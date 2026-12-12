@@ -238,8 +238,8 @@ int FinishShutdown(const ShutdownLease& lease) {
     return 0;
 }
 
-// Polls the shutdown request while the listener may run and fences the
-// serving session through the gate, like a leadership loss.
+// Polls from promotion through serving so a shutdown can also interrupt a
+// private candidate waiting for durable conflict repair.
 class ServingShutdownTrigger {
    public:
     ServingShutdownTrigger(const std::function<bool()>& shutdown_requested,
@@ -737,6 +737,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // Keep the gate alive until after the service is destroyed because the
         // OpLog writer owned by the service invokes a callback that uses it.
         detail::ServingStateGate serving_state;
+        bool listener_started = false;  // Protected by serving_state.
         auto wrapped_master_service = std::make_shared<WrappedMasterService>(
             wrapped_config, config.http_metadata_server,
             config.http_metadata_remote_url);
@@ -746,6 +747,24 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // Runs the term's handlers once they are registered. It drains before
         // the service goes, so release the service through release_service.
         std::unique_ptr<RpcWorkerPool> worker_pool;
+        // The supervisor can be blocked in restore before it reaches
+        // listener startup. Signal the candidate even in that window.
+        ServingShutdownTrigger shutdown_trigger(shutdown_requested, [&]() {
+            serving_state.RequestShutdown([&]() {
+                if (listener_started) {
+                    admin_server.SetServiceAvailable(false);
+                    label_reconciler.SetLeader(false);
+                    SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
+                }
+                wrapped_master_service->RequestStop();
+                if (listener_started) {
+                    LOG(INFO)
+                        << "Trying to stop server, reason=shutdown requested";
+                    server.stop();
+                }
+            });
+        });
+
         // Stops the term's resources that exist, in the serving-exit order,
         // and keeps the service, the index and the gate alive through the
         // exit. Each step is a no-op on a resource not yet created or
@@ -756,31 +775,25 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 // release the last service owner. A terminal writer callback
                 // captures wrapped_master_service by reference.
                 serving_state.RequestShutdown([] {});
-                wrapped_master_service->RequestStopBatchOpLogPruningWorker();
+                shutdown_trigger.Stop();
+                DeactivateServingState(admin_server, label_reconciler);
+                // A pooled Weight RPC can be waiting for a journal retry.
+                // Cancel its durability wait before joining the RPC workers.
+                wrapped_master_service->RequestStop();
                 worker_pool.reset();
                 StopLeadershipMonitor(monitor);
-                wrapped_master_service->StopBatchOpLogPruningWorker();
-                wrapped_master_service->StopBatchOpLogWriter();
-                DeactivateServingState(admin_server, label_reconciler);
-                // Local cleanup requests finish or time out before the lease
-                // release; a server that accepted a request whose reply was
-                // lost may still apply it afterwards.
-                wrapped_master_service->StopHttpMetadataCleanup();
+                admin_server.WaitForActiveServiceRequests();
+                wrapped_master_service->Stop();
                 LOG(INFO) << "Shutdown stopped the term's workers, monitor "
                              "and OpLog writer";
             };
         auto release_service = [&]() {
+            std::unique_ptr<LeadershipMonitorHandle> no_monitor;
+            stop_term_resources(no_monitor);
             if (ShutdownObserved(shutdown_requested)) {
-                std::unique_ptr<LeadershipMonitorHandle> no_monitor;
-                stop_term_resources(no_monitor);
                 shutdown_exit("service_release",
                               term_lease);  // Does not return.
             }
-            serving_state.RequestShutdown([] {});
-            wrapped_master_service->RequestStopBatchOpLogPruningWorker();
-            worker_pool.reset();
-            wrapped_master_service->StopBatchOpLogPruningWorker();
-            wrapped_master_service->StopBatchOpLogWriter();
             wrapped_master_service.reset();
         };
         wrapped_master_service->SetBatchOpLogTerminalCallback(
@@ -790,9 +803,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                << toString(state.error);
                     DeactivateServingState(admin_server, label_reconciler);
                     SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
-                    wrapped_master_service
-                        ->RequestStopBatchOpLogPruningWorker();
-                    server.stop();
+                    wrapped_master_service->RequestStop();
+                    if (listener_started) server.stop();
                 });
             });
 
@@ -825,7 +837,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             LOG(ERROR) << "Standby restore failed: "
                        << toString(restore_result.error());
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(leadership_session->view);
             SetRuntimeState(admin_server, MasterRuntimeState::kRecovering);
             if (HandleLeadershipPhaseError("standby restore failure",
@@ -844,7 +855,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             LOG(WARNING) << "Leadership expired during restore, applied_seq="
                          << promotion_ctx->applied_cursor.last_seq;
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("restore lease loss",
                                         release_term("restore_loss"));
@@ -854,6 +864,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         SetRuntimeState(admin_server, MasterRuntimeState::kLeaderWarmup);
 
+        // Revalidate leadership after restore; resolve KV publishing to active
+        // or disabled and launch business workers only if preflight succeeds.
         auto serve_preflight =
             leader_coordinator.RenewLeadership(*leadership_session);
         if (ShutdownObserved(shutdown_requested)) {
@@ -863,7 +875,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
         if (!serve_preflight) {
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(leadership_session->view);
             if (HandleLeadershipPhaseError("serve preflight failure",
                                            "validate leadership before serving",
@@ -876,12 +887,30 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
         if (!serve_preflight.value()) {
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("serve preflight expiration",
                                         release_term("preflight_expiry"));
             LOG(WARNING) << "Leadership expired before entering serve phase";
             admin_server.SetObservedLeader(std::nullopt);
+            continue;
+        }
+        if (const ErrorCode start_err = wrapped_master_service->Start();
+            start_err != ErrorCode::OK) {
+            if (ShutdownObserved(shutdown_requested)) {
+                std::unique_ptr<LeadershipMonitorHandle> no_monitor;
+                stop_term_resources(no_monitor);
+                return shutdown_exit("worker_start", term_lease);
+            }
+            LOG(ERROR) << "MasterService::Start failed to launch workers: "
+                       << toString(start_err);
+            release_service();
+            return_to_standby(leadership_session->view);
+            if (HandleLeadershipPhaseError(
+                    "master service worker startup failure",
+                    "start master service workers",
+                    release_term("worker_start"), start_err, spec.type)) {
+                return -1;
+            }
             continue;
         }
 
@@ -893,9 +922,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             if (pruning_error != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to start batch OpLog pruning worker: "
                            << toString(pruning_error);
-                wrapped_master_service->StopBatchOpLogPruningWorker();
                 release_service();
-                DeactivateServingState(admin_server, label_reconciler);
                 return_to_standby(leadership_session->view);
                 if (HandleLeadershipPhaseError(
                         "batch OpLog pruning worker startup failure",
@@ -923,17 +950,16 @@ int RunSupervisorLoop(const HABackendSpec& spec,
 
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session,
-            [&server, &admin_server, &serving_state, &label_reconciler,
-             &wrapped_master_service](auto reason) {
+            [&server, &admin_server, &serving_state, &listener_started,
+             &label_reconciler, &wrapped_master_service](auto reason) {
                 serving_state.RequestShutdown([&]() {
                     admin_server.SetServiceAvailable(false);
                     label_reconciler.SetLeader(false);
                     SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
                     LOG(INFO) << "Trying to stop server, reason="
                               << LeadershipLossReasonToString(reason);
-                    wrapped_master_service
-                        ->RequestStopBatchOpLogPruningWorker();
-                    server.stop();
+                    wrapped_master_service->RequestStop();
+                    if (listener_started) server.stop();
                 });
             });
         if (ShutdownObserved(shutdown_requested)) {
@@ -946,7 +972,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
         if (!leadership_monitor) {
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(leadership_session->view);
             if (HandleLeadershipPhaseError(
                     "serve monitor startup failure", "start leadership monitor",
@@ -958,40 +983,27 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
         auto leadership_monitor_handle = std::move(leadership_monitor.value());
 
-        ServingShutdownTrigger shutdown_trigger(shutdown_requested, [&]() {
-            serving_state.RequestShutdown([&]() {
-                admin_server.SetServiceAvailable(false);
-                label_reconciler.SetLeader(false);
-                SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
-                LOG(INFO) << "Trying to stop server, reason=shutdown requested";
-                wrapped_master_service->RequestStopBatchOpLogPruningWorker();
-                server.stop();
-            });
-        });
-
         std::optional<async_simple::Future<coro_rpc::err_code>> ec;
         TestFailPoint::Wait("supervisor_before_serve_start");
         serving_state.RunIfActive([&]() {
             if (!ShutdownObserved(shutdown_requested)) {
                 ec.emplace(server.async_start());
+                listener_started = true;
             }
         });
         if (!ec.has_value()) {
-            shutdown_trigger.Stop();
             if (ShutdownObserved(shutdown_requested)) {
                 stop_term_resources(leadership_monitor_handle);
                 return shutdown_exit("serve_start", term_lease);
             }
             StopLeadershipMonitor(leadership_monitor_handle);
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(std::nullopt);
             LogLeadershipReleaseWarning("serve startup cancellation",
                                         release_term("serve_start_cancel"));
             continue;
         }
         if (ec->hasResult()) {
-            shutdown_trigger.Stop();
             LOG(ERROR) << "Failed to start master service: "
                        << ec->result().value();
             if (ShutdownObserved(shutdown_requested)) {
@@ -1000,7 +1012,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             }
             StopLeadershipMonitor(leadership_monitor_handle);
             release_service();
-            DeactivateServingState(admin_server, label_reconciler);
             return_to_standby(leadership_session->view);
             auto err = release_term("serve_start_failure");
             if (err != ErrorCode::OK) {
@@ -1033,6 +1044,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             } else {
                 serving_state.RequestShutdown([&]() {
                     DeactivateServingState(admin_server, label_reconciler);
+                    wrapped_master_service->RequestStop();
                     server.stop();
                 });
             }
@@ -1043,7 +1055,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                        << toString(publish_ready_err);
             StopLeadershipMonitor(leadership_monitor_handle);
             auto server_err = std::move(ec.value()).get();
-            shutdown_trigger.Stop();
             LOG(ERROR) << "Master service stopped after readiness failure: "
                        << server_err;
             if (ShutdownObserved(shutdown_requested)) {
@@ -1063,22 +1074,12 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         }
 
         auto server_err = std::move(ec.value()).get();
-        shutdown_trigger.Stop();
-        wrapped_master_service->RequestStopBatchOpLogPruningWorker();
-        // Finish the calls the workers still hold before the term's OpLog
-        // writer and leadership go, as inline handlers would have.
-        worker_pool.reset();
         LOG(ERROR) << "Master service stopped: " << server_err;
-
-        StopLeadershipMonitor(leadership_monitor_handle);
-        wrapped_master_service->StopBatchOpLogPruningWorker();
-        wrapped_master_service->StopBatchOpLogWriter();
-        DeactivateServingState(admin_server, label_reconciler);
-        wrapped_master_service->StopHttpMetadataCleanup();
+        stop_term_resources(leadership_monitor_handle);
         auto err = release_term("serving");
         LOG(INFO) << "Release leadership: " << toString(err);
         auto current_view = leader_coordinator.ReadCurrentView();
-        release_service();
+        wrapped_master_service.reset();
         if (ShutdownObserved(shutdown_requested)) {
             return shutdown_exit("standby_reentry", term_lease);
         }

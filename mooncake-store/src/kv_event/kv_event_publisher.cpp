@@ -128,16 +128,31 @@ KvEventPublisher::KvEventPublisher(KvEventConfig config)
         return;
     }
 
-    worker_ = std::thread(&KvEventPublisher::WorkerLoop, this);
+    try {
+        worker_ = std::thread(&KvEventPublisher::WorkerLoop, this);
+    } catch (...) {
+        zmq_close(zmq_socket_);
+        zmq_socket_ = nullptr;
+        zmq_ctx_destroy(zmq_context_);
+        zmq_context_ = nullptr;
+        config_.enabled = false;
+        throw;
+    }
     LOG(INFO) << "kv_events publisher enabled on " << config_.bind_endpoint
               << " backend_id=" << config_.backend_id;
 }
 
-KvEventPublisher::~KvEventPublisher() {
-    if (!config_.enabled) {
+KvEventPublisher::~KvEventPublisher() { Stop(); }
+
+void KvEventPublisher::Stop() {
+    if (!config_.enabled && !worker_.joinable() && !zmq_socket_ &&
+        !zmq_context_) {
         return;
     }
-    stop_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        stop_.store(true, std::memory_order_release);
+    }
     queue_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
@@ -150,6 +165,7 @@ KvEventPublisher::~KvEventPublisher() {
         zmq_ctx_destroy(zmq_context_);
         zmq_context_ = nullptr;
     }
+    config_.enabled = false;
 }
 
 void KvEventPublisher::PublishTransition(std::string_view object_key,

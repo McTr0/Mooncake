@@ -45,6 +45,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     weight_residency_planner.cpp
     shared_nvme_kv_id_allocator.cpp
     master_metric_manager.cpp
+    kv_event/kv_event_sink.cpp
     segment/region_driver.cpp
     placement/index.cpp
     placement/replica_allocator.cpp

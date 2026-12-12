@@ -124,6 +124,9 @@ class OrderedOpLogWriter {
         uint64_t sequence,
         std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
+    // A prepared writer accepts reservations before Start(). A running one
+    // can pause admission during retry without needing another startup.
+    bool IsRunning() const;
     bool IsAccepting() const;
     ErrorCode LastError() const;
     std::optional<OrderedOpLogWriterTerminalState> GetTerminalState() const;
@@ -132,6 +135,10 @@ class OrderedOpLogWriter {
     // can no longer publish runtime metrics after this handoff.
     void ActivateRuntimeMetrics();
     void Start();
+    // Close admission and interrupt backoff without joining threads or
+    // executing continuations on the caller. A running writer wakes pending
+    // durability waiters asynchronously. Before Start(), Stop() drains them.
+    void RequestStop();
     // Concurrent callers share one join. Calls on writer-owned threads only
     // request shutdown; the owner must call Stop() from another thread.
     virtual void Stop();

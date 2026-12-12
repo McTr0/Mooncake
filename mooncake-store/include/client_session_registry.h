@@ -143,6 +143,9 @@ class ClientSessionRegistry {
     // Stop joins expiry before closing publication and waking consumers.
     // Start reopens publication. Lifecycle calls must be serialized.
     void Start();
+    // Signal expiry without joining or closing the queue. Stop() lets the
+    // final pass publish, then consumers can drain it with PopExpired().
+    void RequestStop();
     void Stop();
 
    private:
@@ -333,6 +336,7 @@ class ClientSessionRegistry {
     const Clock::duration active_ttl_;
     const Clock::duration suspicion_ttl_;
     const std::function<bool()> admits_expiry_;
+    std::atomic<bool> expiry_stop_requested_{false};
     TimerScheduler expiry_scheduler_{1};
     TimerScheduler::TimerPtr expiry_timer_;
 };

@@ -31,6 +31,9 @@ class DeadlineQueue {
     // call from producer threads or from within the deadline callback.
     void Schedule(Entry entry, Clock::time_point deadline) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) {
+            return;
+        }
         entries_.push_back(Record{std::move(entry), deadline});
         RearmLocked();
     }
@@ -42,9 +45,18 @@ class DeadlineQueue {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto erased = std::erase_if(
             entries_, [&](const Record& rec) { return predicate(rec.entry); });
-        if (erased > 0) {
+        if (erased > 0 && !stopping_) {
             RearmLocked();
         }
+    }
+
+    // Prevents future deliveries and cancels any pending timer trigger without
+    // blocking. In-flight callbacks run to completion; the owner still calls
+    // TimerScheduler::Stop() to join worker threads.
+    void RequestStop() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+        timer_->Disable();
     }
 
    private:
@@ -70,6 +82,9 @@ class DeadlineQueue {
         std::vector<Record> due;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) {
+                return;
+            }
             const auto now = Clock::now();
             for (auto it = entries_.begin(); it != entries_.end();) {
                 if (it->deadline <= now) {
@@ -90,7 +105,7 @@ class DeadlineQueue {
         }
 
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!entries_.empty()) {
+        if (!stopping_ && !entries_.empty()) {
             const auto earliest =
                 std::min_element(entries_.begin(), entries_.end(),
                                  [](const Record& a, const Record& b) {
@@ -102,6 +117,7 @@ class DeadlineQueue {
 
     Callback callback_;
     std::mutex mutex_;
+    bool stopping_{false};
     std::vector<Record> entries_;
     TimerScheduler::TimerPtr timer_;
 };

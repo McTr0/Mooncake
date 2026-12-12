@@ -5,10 +5,8 @@
 //   (non-HA: Constructed -> Ready via MarkReadyForServing)
 //   Recovering -> Failed on a failed restore.
 //
-// Slice 1 changes no locking behavior: master_state_mutex_ stays exactly
-// where it was. What it adds is (a) explicit transitions with a single
-// restore admission point and (b) worker admission that pauses business
-// background threads during the restore window, independent of that lock.
+// Startup commits worker admission after the last restore. Serving activation
+// requires a ready, started candidate and a stop request closes it permanently.
 
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
@@ -18,6 +16,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <future>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -27,6 +27,62 @@
 
 #include "master_service_test_fixture.h"
 #include "types.h"
+
+#ifdef __linux__
+#include <cerrno>
+#include <dlfcn.h>
+#include <pthread.h>
+
+namespace {
+// Like kvcs_object_storage_adapter_test, inject the failure at the real
+// pthread boundary. Arm only the thread executing Start(), after any ZMQ
+// setup, so unrelated threads and the publisher can start normally.
+struct LaunchProbe {
+    const mooncake::MasterService& service;
+    bool wait_for_publisher;
+    unsigned fail_after;
+    std::function<int()> on_partial_start;
+    unsigned created{0};
+    unsigned joined{0};
+};
+thread_local LaunchProbe* launch_probe = nullptr;
+
+mooncake::ErrorCode StartWithProbe(mooncake::MasterService& service,
+                                   LaunchProbe& probe) {
+    struct Reset {
+        ~Reset() { launch_probe = nullptr; }
+    } reset;
+    launch_probe = &probe;
+    return service.Start();
+}
+}  // namespace
+
+extern "C" int pthread_create(pthread_t* thread, const pthread_attr_t* attr,
+                              void* (*start)(void*), void* arg) noexcept {
+    static const auto create = reinterpret_cast<decltype(&pthread_create)>(
+        dlsym(RTLD_NEXT, "pthread_create"));
+    auto* probe = launch_probe;
+    if (!probe ||
+        (probe->wait_for_publisher && !probe->service.KvEventsEnabled())) {
+        return create(thread, attr, start, arg);
+    }
+    if (probe->created == probe->fail_after) {
+        const int error = probe->on_partial_start();
+        if (error != 0) return error;
+    }
+    const int result = create(thread, attr, start, arg);
+    if (result == 0) ++probe->created;
+    return result;
+}
+
+extern "C" int pthread_join(pthread_t thread, void** result) {
+    static const auto join = reinterpret_cast<decltype(&pthread_join)>(
+        dlsym(RTLD_NEXT, "pthread_join"));
+    const int status = join(thread, result);
+    if (launch_probe && status == 0) ++launch_probe->joined;
+    return status;
+}
+#endif
 
 namespace mooncake::test {
 
@@ -71,7 +127,9 @@ TEST_F(MasterServiceTest, RestoreLifecycleFreshServiceStartsConstructed) {
     MasterService service(MakeStrictTenantConfig({"default"}));
     MasterServiceTestPeer peer(service);
     EXPECT_EQ(RestoreLifecycleState::kConstructed,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
+    EXPECT_FALSE(service.IsStarted());
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     EXPECT_TRUE(peer.AdmitsBusinessWorkersForTesting());
 }
 
@@ -85,14 +143,22 @@ TEST_F(MasterServiceTest, RestoreLifecycleSuccessfulRestoreReachesReady) {
         {entry}, /*initial_oplog_sequence_id=*/0, {seg});
     ASSERT_TRUE(result.has_value());
 
-    // Ready means the restore window is over: workers are admitted again,
-    // and serving has not been activated yet.
+    // Ready means the restore window is over, and workers remain paused
+    // until Start() resolves KV publishing and launches them.
     EXPECT_EQ(RestoreLifecycleState::kReady,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
-    EXPECT_TRUE(
-        MasterServiceTestPeer(service).AdmitsBusinessWorkersForTesting());
+              service.GetRestoreLifecycleState());
+    EXPECT_FALSE(service.IsStarted());
     EXPECT_TRUE(
         service.ExistKey("restored_key", TenantId::Default()).value_or(false));
+
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    EXPECT_TRUE(service.IsStarted());
+
+    // Restore must be refused once workers have started.
+    auto late = service.RestoreFromStandbySnapshot(
+        {entry}, /*initial_oplog_sequence_id=*/0, {seg});
+    ASSERT_FALSE(late.has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, late.error());
 }
 
 TEST_F(MasterServiceTest, RestoreLifecycleRestoreAfterServingIsRefused) {
@@ -105,19 +171,17 @@ TEST_F(MasterServiceTest, RestoreLifecycleRestoreAfterServingIsRefused) {
                     .RestoreFromStandbySnapshot(
                         {entry}, /*initial_oplog_sequence_id=*/0, {seg})
                     .has_value());
-    service.MarkReadyForServing();
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     service.ActivateServing();
     ASSERT_EQ(RestoreLifecycleState::kServing,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
 
-    // The RFC's proposed constraint: no Serving -> Recovering edge. A
-    // restore may only enter before serving was ever activated.
     auto late = service.RestoreFromStandbySnapshot(
         {entry}, /*initial_oplog_sequence_id=*/0, {seg});
     ASSERT_FALSE(late.has_value());
     EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, late.error());
     EXPECT_EQ(RestoreLifecycleState::kServing,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
 }
 
 TEST_F(MasterServiceTest, RestoreLifecycleRetryAfterFailedRestoreReachesReady) {
@@ -132,7 +196,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleRetryAfterFailedRestoreReachesReady) {
                          {}, /*initial_oplog_sequence_id=*/0, {invalid_seg})
                      .has_value());
     EXPECT_EQ(RestoreLifecycleState::kFailed,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
 
     // Replacement restore semantics are unchanged: a retry from Failed is
     // allowed (the HA discard-repair retry tests rely on this) and a
@@ -144,7 +208,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleRetryAfterFailedRestoreReachesReady) {
                         {entry}, /*initial_oplog_sequence_id=*/0, {seg})
                     .has_value());
     EXPECT_EQ(RestoreLifecycleState::kReady,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
 }
 
 TEST_F(MasterServiceTest, RestoreLifecycleFailedRestoreReachesFailed) {
@@ -157,12 +221,12 @@ TEST_F(MasterServiceTest, RestoreLifecycleFailedRestoreReachesFailed) {
         {}, /*initial_oplog_sequence_id=*/0, {invalid_seg});
     ASSERT_FALSE(result.has_value());
 
-    // Failed is terminal for the candidate: workers stay paused until the
-    // supervisor destroys the service.
+    // Only a successful restore retry may make this candidate startable.
     EXPECT_EQ(RestoreLifecycleState::kFailed,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
     EXPECT_FALSE(
         MasterServiceTestPeer(service).AdmitsBusinessWorkersForTesting());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
 }
 
 TEST_F(MasterServiceTest, RestoreLifecycleActivateServingRequiresReady) {
@@ -172,15 +236,16 @@ TEST_F(MasterServiceTest, RestoreLifecycleActivateServingRequiresReady) {
     // lifecycle: only a successful restore (Ready) may reach Serving.
     service.ActivateServing();
     EXPECT_EQ(RestoreLifecycleState::kConstructed,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
 
-    // The non-HA path: Constructed -> Ready -> Serving, explicitly.
     service.MarkReadyForServing();
+    service.ActivateServing();
     EXPECT_EQ(RestoreLifecycleState::kReady,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     service.ActivateServing();
     EXPECT_EQ(RestoreLifecycleState::kServing,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
 }
 
 TEST_F(MasterServiceTest, RestoreLifecycleMarkReadyRequiresConstructed) {
@@ -197,7 +262,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleMarkReadyRequiresConstructed) {
     // it after a restore must not undo the Ready state or re-open anything.
     service.MarkReadyForServing();
     EXPECT_EQ(RestoreLifecycleState::kReady,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
 }
 
 TEST_F(MasterServiceTest, RestoreLifecycleWorkersPausedOnlyInRestoreWindows) {
@@ -206,6 +271,8 @@ TEST_F(MasterServiceTest, RestoreLifecycleWorkersPausedOnlyInRestoreWindows) {
     MasterService service(config);
     MasterServiceTestPeer peer(service);
     auto& sessions = MasterServiceTestPeer::ClientSessions(service);
+    EXPECT_FALSE(service.IsStarted());
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     // Drive expiry synchronously.
     sessions.Stop();
 
@@ -224,8 +291,7 @@ TEST_F(MasterServiceTest, RestoreLifecycleWorkersPausedOnlyInRestoreWindows) {
     for (const auto& test_case : cases) {
         MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
             service, test_case.state);
-        EXPECT_EQ(test_case.state,
-                  MasterServiceTestPeer::GetRestoreLifecycleState(service));
+        EXPECT_EQ(test_case.state, service.GetRestoreLifecycleState());
         EXPECT_EQ(test_case.admitted, peer.AdmitsBusinessWorkersForTesting())
             << "state=" << static_cast<int>(test_case.state);
 
@@ -272,13 +338,16 @@ TEST_F(MasterServiceTest, RestoreLifecycleOverlappingRestoreIsRefused) {
     const auto recovering_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (std::chrono::steady_clock::now() < recovering_deadline) {
-        if (MasterServiceTestPeer::GetRestoreLifecycleState(service) ==
+        if (service.GetRestoreLifecycleState() ==
             RestoreLifecycleState::kRecovering) {
             saw_recovering = true;
             break;
         }
         std::this_thread::yield();
     }
+
+    // Start() must also be refused while a restore is in flight.
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
 
     // The overlapping call must be refused at admission. It runs on its own
     // thread with a bounded wait: if admission ever regressed into blocking on
@@ -312,9 +381,116 @@ TEST_F(MasterServiceTest, RestoreLifecycleOverlappingRestoreIsRefused) {
     EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, second_result.error());
     ASSERT_TRUE(first_result.has_value());
     EXPECT_EQ(RestoreLifecycleState::kReady,
-              MasterServiceTestPeer::GetRestoreLifecycleState(service));
+              service.GetRestoreLifecycleState());
+    EXPECT_FALSE(service.IsStarted());
+    ASSERT_EQ(ErrorCode::OK, service.Start());
     EXPECT_TRUE(
         MasterServiceTestPeer(service).AdmitsBusinessWorkersForTesting());
 }
+
+#ifdef __linux__
+TEST_F(MasterServiceTest,
+       StartWorkerFailureRollsBackResourcesAndBlocksServing) {
+    MasterServiceConfig config = MakeStrictTenantConfig({"default"});
+#if defined(MOONCAKE_ENABLE_KV_EVENTS) && MOONCAKE_ENABLE_KV_EVENTS
+    config.enable_kv_events = true;
+    config.kv_events_bind_endpoint = "tcp://127.0.0.1:*";
+    config.kv_events_backend_id = "rollback-worker-fail";
+#endif
+    MasterService service(config);
+    service.MarkReadyForServing();
+    bool injected = false;
+    LaunchProbe probe{service, config.enable_kv_events, /*fail_after=*/2, [&] {
+                          injected = true;
+                          return EAGAIN;
+                      }};
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, StartWithProbe(service, probe));
+    EXPECT_TRUE(injected);
+    EXPECT_GT(probe.created, 0u);
+    EXPECT_GE(probe.joined, probe.created);
+    EXPECT_FALSE(service.IsStarted());
+    EXPECT_FALSE(service.KvEventsEnabled());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
+    service.ActivateServing();
+    EXPECT_EQ(RestoreLifecycleState::kReady,
+              service.GetRestoreLifecycleState());
+}
+#endif
+
+TEST_F(MasterServiceTest, RequestStopBlocksRestartRestoreAndServing) {
+    MasterService service(MakeStrictTenantConfig({"default"}));
+    service.MarkReadyForServing();
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    ASSERT_TRUE(service.IsStarted());
+
+    service.RequestStop();
+    EXPECT_FALSE(service.IsStarted());
+
+    // Re-starting after RequestStop() must be refused rather than re-entering
+    // ClientSessionRegistry::Start() or overwriting joinable worker threads.
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
+    EXPECT_FALSE(service.IsStarted());
+
+    service.ActivateServing();
+    EXPECT_EQ(RestoreLifecycleState::kReady,
+              service.GetRestoreLifecycleState());
+
+    const auto restore = service.RestoreFromStandbySnapshot({}, 0, {});
+    ASSERT_FALSE(restore.has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, restore.error());
+
+    service.Stop();
+    service.Stop();
+    EXPECT_FALSE(service.IsStarted());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
+}
+
+TEST_F(MasterServiceTest,
+       RequestStopBeforeStartRefusesStartAndStopRemainsSafe) {
+    MasterService service(MakeStrictTenantConfig({"default"}));
+    service.MarkReadyForServing();
+
+    service.RequestStop();
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
+    EXPECT_FALSE(service.IsStarted());
+
+    service.ActivateServing();
+    EXPECT_EQ(RestoreLifecycleState::kReady,
+              service.GetRestoreLifecycleState());
+
+    service.Stop();
+    service.Stop();
+}
+
+#ifdef __linux__
+TEST_F(MasterServiceTest, RequestStopConcurrentWithStartRollsBackWorkers) {
+    using namespace std::chrono_literals;
+    MasterService service(MakeStrictTenantConfig({"default"}));
+    service.MarkReadyForServing();
+
+    std::promise<void> launching, resume;
+    auto reached = launching.get_future();
+    auto release = resume.get_future();
+    LaunchProbe probe{
+        service, false, /*fail_after=*/2, [&] {
+            launching.set_value();
+            return release.wait_for(10s) == std::future_status::ready ? 0
+                                                                      : EAGAIN;
+        }};
+    auto starting = std::async(std::launch::async,
+                               [&] { return StartWithProbe(service, probe); });
+    const auto status = reached.wait_for(5s);
+    if (status == std::future_status::ready) service.RequestStop();
+    resume.set_value();
+    EXPECT_EQ(std::future_status::ready, status);
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, starting.get());
+    EXPECT_GE(probe.joined, probe.created);
+    EXPECT_FALSE(service.IsStarted());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
+    service.ActivateServing();
+    EXPECT_EQ(RestoreLifecycleState::kReady,
+              service.GetRestoreLifecycleState());
+}
+#endif
 
 }  // namespace mooncake::test

@@ -188,28 +188,24 @@ ErrorCode WrappedMasterService::StartBatchOpLogPruningWorker(
                                                         max_batches_per_second);
 }
 
-void WrappedMasterService::RequestStopBatchOpLogPruningWorker() {
-    master_service_.RequestStopBatchOpLogPruningWorker();
-}
-
-void WrappedMasterService::StopBatchOpLogPruningWorker() {
-    master_service_.StopBatchOpLogPruningWorker();
-}
-
-void WrappedMasterService::StopBatchOpLogWriter() {
-    master_service_.StopBatchOpLogWriter();
-}
-
-void WrappedMasterService::StopHttpMetadataCleanup() {
-    master_service_.StopHttpMetadataCleanup();
-}
-
 void WrappedMasterService::MarkReadyForServing() {
     master_service_.MarkReadyForServing();
 }
 
 void WrappedMasterService::ActivateServing() {
     master_service_.ActivateServing();
+}
+
+ErrorCode WrappedMasterService::Start(ErrorCode* kv_event_error) {
+    return master_service_.Start(kv_event_error);
+}
+
+void WrappedMasterService::RequestStop() { master_service_.RequestStop(); }
+
+void WrappedMasterService::Stop() { master_service_.Stop(); }
+
+bool WrappedMasterService::IsStarted() const noexcept {
+    return master_service_.IsStarted();
 }
 
 MasterService::RestoreLifecycleState

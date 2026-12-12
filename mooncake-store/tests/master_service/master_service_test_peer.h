@@ -50,6 +50,9 @@ class MasterServiceTestPeer {
     static constexpr auto kPromotionCandidateMaxRetries =
         PromotionCandidateTracker::kMaxRetries;
 
+    ErrorCode PrepareBatchOpLogBackendForTesting(
+        std::shared_ptr<HaKvBackend> backend);
+
     ErrorCode SetBatchOpLogBackendForTesting(
         std::shared_ptr<HaKvBackend> backend);
 
@@ -434,6 +437,10 @@ class MasterServiceTestPeer {
         return service.ha_journal_.writer();
     }
 
+    static void StopHaJournalForTesting(MasterService& service) {
+        service.ha_journal_.Stop();
+    }
+
     static auto& PromotionAdmissionThreshold(MasterService& service) {
         return service.promotion_admission_threshold_;
     }
@@ -476,12 +483,6 @@ class MasterServiceTestPeer {
     }
     static const auto& MasterStateMutex(const MasterService& service) {
         return service.master_state_mutex_;
-    }
-
-    // Restore lifecycle (RFC #4700, slice 1).
-    static MasterService::RestoreLifecycleState GetRestoreLifecycleState(
-        MasterService& service) {
-        return service.lifecycle_state_.load(std::memory_order_acquire);
     }
 
     // Force a lifecycle state so worker-admission can be tested without

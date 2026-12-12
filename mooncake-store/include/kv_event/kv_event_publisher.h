@@ -26,6 +26,8 @@ class KvEventPublisher {
     explicit KvEventPublisher(KvEventConfig config);
     ~KvEventPublisher();
 
+    void Stop();
+
     KvEventPublisher(const KvEventPublisher&) = delete;
     KvEventPublisher& operator=(const KvEventPublisher&) = delete;
 
@@ -103,6 +105,8 @@ class KvEventPublisher {
 
     explicit KvEventPublisher(KvEventConfig config)
         : config_(std::move(config)) {}
+
+    void Stop() {}
 
     bool enabled() const { return false; }
 

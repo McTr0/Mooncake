@@ -544,6 +544,59 @@ TEST_F(OrderedOpLogWriterAwaitTest, StopWakesUncoveredWaitersAfterStart) {
     ExpectResult(waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 }
 
+TEST_F(OrderedOpLogWriterAwaitTest, RequestStopDoesNotRunWaitersInline) {
+    using namespace std::chrono_literals;
+    CreateWriter();
+    writer_->Start();
+    auto waiter = writer_->AwaitDurable(1).thenValue([this](ErrorCode error) {
+        BlockCallback();
+        return error;
+    });
+    auto signal =
+        std::async(std::launch::async, [this] { writer_->RequestStop(); });
+    // The leadership thread must be free to close ingress even when a
+    // continuation cannot finish until that thread has made progress.
+    EXPECT_TRUE(WaitForCallback());
+    EXPECT_EQ(std::future_status::ready, signal.wait_for(1s));
+    ReleaseCallback();
+    signal.get();
+    ExpectResult(waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
+
+TEST_F(OrderedOpLogWriterAwaitTest, RequestStopFencesWaiterAgainstLateWrite) {
+    using namespace std::chrono_literals;
+    CreateWriter();
+    auto first = writer_->Reserve();
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(
+        writer_->Commit(std::move(*first), MakeEntry("first"),
+                        [this](const OpLogEntry&) { BlockCallback(); }));
+    writer_->Start();
+    ASSERT_TRUE(WaitForCallback());
+
+    storage_.BlockWrites();
+    auto second = writer_->Reserve();
+    ASSERT_TRUE(second);
+    auto pending = writer_->Commit(std::move(*second), MakeEntry("second"), {});
+    ASSERT_TRUE(pending);
+    const auto sequence = pending->sequence_id();
+    auto& waiter = Await(sequence);
+    ASSERT_TRUE(storage_.WaitForBlockedWrite());
+
+    // Keep the first callback busy until the in-flight write succeeds.
+    // Only a new wait may observe that success after the stop signal.
+    writer_->RequestStop();
+    storage_.UnblockWrites();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (writer_->AwaitDurable(sequence, 0ms).get() != ErrorCode::OK &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(ErrorCode::OK, writer_->AwaitDurable(sequence, 0ms).get());
+    ReleaseCallback();
+    ExpectResult(waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+}
+
 TEST_F(OrderedOpLogWriterAwaitTest, DurableCallbackCompletionIsNotRequired) {
     CreateWriter();
     auto reservation = writer_->Reserve();
@@ -1664,6 +1717,39 @@ TEST(OrderedOpLogWriterFailureTest, StopInterruptsRetryBackoff) {
     EXPECT_FALSE(writer.GetTerminalState().has_value());
     EXPECT_EQ(0u,
               HAMetricManager::instance().get_writer_runtime().retry_delay_ms);
+}
+
+TEST_F(OrderedOpLogWriterAwaitTest,
+       RequestStopInterruptsRetryBackoffAndWakesWaitersBeforeStop) {
+    using namespace std::chrono_literals;
+
+    CreateWriter(OrderedOpLogWriterConfig{.max_entries_per_batch = 1});
+    writer_->Start();
+    storage_.FailNextWrites(100000, ErrorCode::ETCD_OPERATION_ERROR);
+    auto reservation = writer_->Reserve();
+    ASSERT_TRUE(reservation.has_value());
+    auto pending = writer_->Commit(std::move(*reservation), MakeEntry("k1"),
+                                   [](const auto&) {});
+    ASSERT_TRUE(pending.has_value());
+    auto& waiter = Await(pending->sequence_id());
+    auto timed = writer_->AwaitDurable(pending->sequence_id(), 1min);
+    ASSERT_TRUE(storage_.WaitForAttempts(2));
+    ExpectPending(waiter);
+    ExpectPending(timed);
+
+    writer_->RequestStop();
+    EXPECT_FALSE(writer_->IsAccepting());
+    auto rejected = writer_->Reserve();
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, rejected.error());
+    ExpectResult(waiter, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    ExpectResult(timed, ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    EXPECT_FALSE(writer_->GetTerminalState().has_value());
+    EXPECT_EQ(0u,
+              HAMetricManager::instance().get_writer_runtime().retry_delay_ms);
+
+    writer_->RequestStop();
+    writer_->Stop();
 }
 
 TEST(OrderedOpLogWriterFailureTest, SuccessAfterRetryRestoresAccepting) {

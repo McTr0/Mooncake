@@ -145,10 +145,14 @@ set_tests_properties(replica_selection_env_opt_in_test
 add_store_test(session_tag_test session_tag_test.cpp)
 add_store_test(kv_event_publisher_test kv_event_publisher_test.cpp
                kv_event_publisher_batching_test.cpp)
+add_store_test(kv_event_sink_test kv_event_sink_test.cpp)
 if(ENABLE_KV_EVENTS)
   target_compile_definitions(kv_event_publisher_test
                              PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
   target_link_libraries(kv_event_publisher_test PRIVATE Mooncake::libzmq)
+  target_compile_definitions(kv_event_sink_test
+                             PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
+  target_link_libraries(kv_event_sink_test PRIVATE Mooncake::libzmq)
 endif()
 add_subdirectory(master_service)
 
@@ -158,6 +162,14 @@ add_store_test(piece_put_master_test piece_put_master_test.cpp)
 add_store_test(piece_put_integration_test piece_put_integration_test.cpp)
 add_store_test(master_service_restore_lifecycle_test
                master_service_restore_lifecycle_test.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_libraries(master_service_restore_lifecycle_test
+                        PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(ENABLE_KV_EVENTS)
+  target_compile_definitions(master_service_restore_lifecycle_test
+                             PRIVATE MOONCAKE_ENABLE_KV_EVENTS=1)
+endif()
 add_store_test(master_service_probe_policy_test
                master_service_probe_policy_test.cpp)
 add_store_test(master_service_weight_management_test
