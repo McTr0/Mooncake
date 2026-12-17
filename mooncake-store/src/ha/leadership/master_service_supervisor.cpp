@@ -372,10 +372,6 @@ void ActivateServingState(MasterAdminServer& admin_server,
     admin_server.SetServiceAvailable(true);
     SetRuntimeState(admin_server, MasterRuntimeState::kServing);
     label_reconciler.SetLeader(true);
-    // RFC #4700 slice 1: the promotion restore already moved the service
-    // Constructed -> Recovering -> Ready; this is the Ready -> Serving
-    // edge, taken only after readiness is published.
-    service->ActivateServing();
 }
 
 void DeactivateServingState(MasterAdminServer& admin_server,
@@ -738,6 +734,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // OpLog writer owned by the service invokes a callback that uses it.
         detail::ServingStateGate serving_state;
         bool listener_started = false;  // Protected by serving_state.
+        std::atomic<bool> graceful_sigterm_drain{false};
         auto wrapped_master_service = std::make_shared<WrappedMasterService>(
             wrapped_config, config.http_metadata_server,
             config.http_metadata_remote_url);
@@ -751,16 +748,18 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         // listener startup. Signal the candidate even in that window.
         ServingShutdownTrigger shutdown_trigger(shutdown_requested, [&]() {
             serving_state.RequestShutdown([&]() {
+                LOG(INFO) << "Trying to stop server, reason=shutdown requested";
                 if (listener_started) {
                     admin_server.SetServiceAvailable(false);
                     label_reconciler.SetLeader(false);
                     SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
-                }
-                wrapped_master_service->RequestStop();
-                if (listener_started) {
-                    LOG(INFO)
-                        << "Trying to stop server, reason=shutdown requested";
+                    graceful_sigterm_drain.store(true,
+                                                 std::memory_order_release);
+                    wrapped_master_service->RequestStop(
+                        MasterService::StopMode::kGracefulDrain);
                     server.stop();
+                } else {
+                    wrapped_master_service->RequestStop();
                 }
             });
         });
@@ -777,9 +776,14 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                 serving_state.RequestShutdown([] {});
                 shutdown_trigger.Stop();
                 DeactivateServingState(admin_server, label_reconciler);
-                // A pooled Weight RPC can be waiting for a journal retry.
-                // Cancel its durability wait before joining the RPC workers.
-                wrapped_master_service->RequestStop();
+                // On graceful SIGTERM while serving, keep a healthy OpLog
+                // writer accepting already-admitted RPCs during worker_pool
+                // drain while stopping workers/pruner and aborting retry waits.
+                // On step-down/failure, close admission immediately.
+                wrapped_master_service->RequestStop(
+                    graceful_sigterm_drain.load(std::memory_order_acquire)
+                        ? MasterService::StopMode::kGracefulDrain
+                        : MasterService::StopMode::kImmediate);
                 worker_pool.reset();
                 StopLeadershipMonitor(monitor);
                 admin_server.WaitForActiveServiceRequests();
@@ -914,31 +918,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
             continue;
         }
 
-        if (config.enable_oplog_snapshot) {
-            const ErrorCode pruning_error =
-                wrapped_master_service->StartBatchOpLogPruningWorker(
-                    config.oplog_prune_chunk_batch_count,
-                    config.oplog_prune_max_batches_per_second);
-            if (pruning_error != ErrorCode::OK) {
-                LOG(ERROR) << "Failed to start batch OpLog pruning worker: "
-                           << toString(pruning_error);
-                release_service();
-                return_to_standby(leadership_session->view);
-                if (HandleLeadershipPhaseError(
-                        "batch OpLog pruning worker startup failure",
-                        "start batch OpLog pruning worker",
-                        release_term("pruning_start"), pruning_error,
-                        spec.type)) {
-                    return -1;
-                }
-                continue;
-            }
-            LOG(INFO) << "Batch OpLog pruning worker started, chunk_batches="
-                      << config.oplog_prune_chunk_batch_count
-                      << ", max_batches_per_second="
-                      << config.oplog_prune_max_batches_per_second;
-        }
-
         worker_pool = std::make_unique<RpcWorkerPool>(
             config.handler_worker_thread_num != 0
                 ? config.handler_worker_thread_num
@@ -951,14 +930,18 @@ int RunSupervisorLoop(const HABackendSpec& spec,
         auto leadership_monitor = leader_coordinator.StartLeadershipMonitor(
             *leadership_session,
             [&server, &admin_server, &serving_state, &listener_started,
-             &label_reconciler, &wrapped_master_service](auto reason) {
+             &label_reconciler, &wrapped_master_service,
+             &graceful_sigterm_drain](auto reason) {
+                // Even if graceful SIGTERM already won serving_state, lease
+                // loss revokes authority to commit, so escalate immediately.
+                graceful_sigterm_drain.store(false, std::memory_order_release);
+                wrapped_master_service->RequestStop();
                 serving_state.RequestShutdown([&]() {
                     admin_server.SetServiceAvailable(false);
                     label_reconciler.SetLeader(false);
                     SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
                     LOG(INFO) << "Trying to stop server, reason="
                               << LeadershipLossReasonToString(reason);
-                    wrapped_master_service->RequestStop();
                     if (listener_started) server.stop();
                 });
             });

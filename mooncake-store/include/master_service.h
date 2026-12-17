@@ -68,7 +68,7 @@
 #include "ha/orphaned_segments.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "task_manager.h"
-#include "kv_event/kv_event_sink.h"
+#include "kv_event/kv_event_publisher.h"
 #include "ha/oplog/ha_journal.h"
 #include "ha/oplog/oplog_types.h"
 #include "ha/oplog/ordered_oplog_writer.h"
@@ -133,22 +133,53 @@ class MasterService {
     MasterService(const MasterServiceConfig& config);
     ~MasterService();
 
+    /**
+     * @brief Unified startup, restore, and shutdown lifecycle state.
+     *
+     *   kInit --Restore()--> kRestoring --ok--> kInit (retryable Restore)
+     *     ^                     |
+     *     |                     +--err--> kRestoreFailed (blocks Start)
+     *     +-------Restore()---------------------+
+     *
+     *   kInit --Start()--> kRunning (one-way gate; blocks Restore)
+     *   {kInit, kRestoring, kRestoreFailed, kRunning}
+     *         --RequestStop()--> kStopping (monotonic; wakes AwaitDurable)
+     *         --Stop()---------> kStopped  (all workers & publisher joined)
+     */
+    enum class LifecycleState {
+        kInit,           // constructed or cleanly restored; ready to Start()
+        kRestoring,      // HA restore in flight; Start() & Restore() refused
+        kRestoreFailed,  // restore failed; retry must succeed before Start()
+        kRunning,        // Start() committed; workers active; Restore() refused
+        kStopping,       // RequestStop() latched; Start() & Restore() refused
+        kStopped,        // Stop() completed; workers & publisher joined
+    };
+
+    enum class StopMode {
+        kImmediate,      // Close OpLog writer admission & fail waits now
+        kGracefulDrain,  // Stop workers/pruner; let healthy admitted RPCs
+                         // persist, but abort OpLog retry waits immediately
+    };
+
     // Call after the last restore and before opening ingress. Returns OK iff
     // background workers started (IsStarted() == true) and non-OK iff startup
     // was refused or rolled back (IsStarted() == false). If only the KV event
     // publisher fails to start, Start() logs the error, continues serving with
-    // publishing disabled, returns OK, and writes the sink error to
+    // publishing disabled, returns OK, and writes the publisher error to
     // `kv_event_error` when non-null.
     ErrorCode Start(ErrorCode* kv_event_error = nullptr);
-    // Signal producers and the journal without joining threads. Once requested,
-    // shutdown permanently excludes startup, restore and serving activation.
-    void RequestStop();
-    // Quiesces background workers and drains the KV event sink before
+    // Signal producers, timers, and the journal without joining threads. Once
+    // requested, shutdown permanently excludes startup and restore.
+    void RequestStop(StopMode mode = StopMode::kImmediate);
+    // Quiesces background workers and drains the KV event publisher before
     // destruction. Idempotent.
     void Stop();
+    LifecycleState GetLifecycleState() const noexcept {
+        return state_.load(std::memory_order_acquire);
+    }
     bool IsStarted() const noexcept {
-        return worker_state_.load(std::memory_order_acquire) ==
-               WorkerState::kStarted;
+        return state_.load(std::memory_order_acquire) ==
+               LifecycleState::kRunning;
     }
 
     [[nodiscard]] KVCacheEvictControl EvictControlForKind(
@@ -198,8 +229,6 @@ class MasterService {
 
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
-    ErrorCode StartBatchOpLogPruningWorker(uint64_t chunk_batch_count,
-                                           uint64_t max_batches_per_second);
 
     /**
      * @brief Mount a memory segment for buffer allocation. This function is
@@ -1036,46 +1065,6 @@ class MasterService {
         size_t chunk_object_count = kDefaultBatchOpLogPromotionChunkObjects);
 
     /**
-     * @brief Restore lifecycle and serving activation.
-     *
-     * A private HA candidate enters Recovering, then Ready or Failed.
-     * It can retry from either state until Start() commits worker startup
-     * or shutdown is requested. A failed restore must succeed on retry
-     * before workers can start. Standalone and embedded masters skip
-     * restore and move directly from Constructed to Ready.
-     *
-     * Start() resolves publishing and launches workers before ingress.
-     * ActivateServing() requires both Ready and a successful worker start.
-     * Standalone and embedded masters activate before registering RPCs.
-     * HA activates after opening the listener and publishing readiness.
-     * The transport determines reachability independently of this state.
-     */
-    enum class RestoreLifecycleState {
-        kConstructed,  // components built; direct callers may call Start()
-        kRecovering,   // HA promotion restore in flight; workers paused
-        kReady,        // restore + durable repair done; serving not activated
-        kServing,      // committed to normal operation; restore refused
-        kFailed,       // restore must succeed on retry before Start()
-    };
-
-    /// Current lifecycle state; safe to call from any thread.
-    RestoreLifecycleState GetRestoreLifecycleState() const;
-
-    /**
-     * @brief Non-HA initialization step: Constructed -> Ready.
-     * The non-HA and embedded paths have no restore, so they open the
-     * lifecycle directly. Refuses (logs) any other source state.
-     */
-    void MarkReadyForServing();
-
-    /**
-     * @brief Activate serving after Start(): Ready -> Serving.
-     * Logs and refuses activation unless the service is Ready and its
-     * workers are running.
-     */
-    void ActivateServing();
-
-    /**
      * @brief Query the status of a task
      * @return Task basic info
      */
@@ -1125,12 +1114,9 @@ class MasterService {
 
    private:
     // Lifecycle wrapper around the restore implementation: performs the
-    // {Constructed, Ready, Failed} -> Recovering -> {Ready, Failed}
-    // transitions so a promotion restore has an explicit lifecycle
-    // bookkeeping point (RFC #4700, slice 1). Entry from Serving is
-    // refused per the RFC's proposed no-cycles constraint; the existing
-    // restore retry semantics (replacement restore from Ready or Failed)
-    // are unchanged and remain covered by the HA tests.
+    // {kInit, kRestoreFailed} -> kRestoring -> {kInit, kRestoreFailed}
+    // transitions while refusing entry once Start() or RequestStop() has run.
+    // Concurrent RequestStop() monotonically latches kStopping.
     tl::expected<void, ErrorCode> RestoreFromStandbyState(
         const std::vector<StandbyObjectEntry>* legacy_objects,
         const StandbyMetadataStore* metadata_store,
@@ -1290,7 +1276,7 @@ class MasterService {
 
     // Owns the KV event publisher, tenant clear epochs, and clear counters.
     // Declared before `namespaces_` so it outlives every namespace.
-    KvEventSink kv_event_sink_;
+    KvEventPublisher kv_event_publisher_;
 
     // One namespace per tenant id written to, each owning that tenant's object
     // route; a namespace stays put once created (see NamespaceTable). When
@@ -1307,7 +1293,7 @@ class MasterService {
                 metadata::LeaseEvictionIndex::Options{
                     .defer_until_soft_pin_expiry =
                         !allow_evict_soft_pinned_objects_}),
-            &kv_event_sink_);
+            &kv_event_publisher_);
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -2246,6 +2232,9 @@ class MasterService {
         const std::vector<std::string>& target_segments);
 
     const bool enable_oplog_;
+    const bool enable_oplog_snapshot_;
+    const uint64_t oplog_prune_chunk_batch_count_;
+    const uint64_t oplog_prune_max_batches_per_second_;
     const bool weight_management_mutations_enabled_;
     const uint64_t restore_repair_durable_timeout_ms_;
 
@@ -2316,21 +2305,14 @@ class MasterService {
 
     mutable std::shared_mutex master_state_mutex_;
 
-    // Restore admission, worker launch, serving activation and final joins
-    // are serialized by lifecycle_control_mutex_. RequestStop can interrupt
-    // startup without that lock and must never be overwritten by Start.
-    std::atomic<RestoreLifecycleState> lifecycle_state_{
-        RestoreLifecycleState::kConstructed};
+    // Restore admission, worker launch, and final joins are serialized by
+    // lifecycle_control_mutex_. RequestStop() latches kStopping without that
+    // lock and is never overwritten by Start() or Restore().
+    std::atomic<LifecycleState> state_{LifecycleState::kInit};
     std::mutex lifecycle_control_mutex_;
-    enum class WorkerState { kNotStarted, kStarted, kStopRequested };
-    std::atomic<WorkerState> worker_state_{WorkerState::kNotStarted};
-    bool stopped_{false};  // Guarded by lifecycle_control_mutex_.
 
     void StopHttpMetadataCleanupLocked();
-    void StopWorkersAndSinkLocked();
-
-    // Business workers run only after startup has committed, outside restore.
-    bool AdmitsBusinessWorkers() const;
+    void StopWorkersAndPublisherLocked();
 
     // Discarded replicas management
     const std::chrono::seconds put_start_discard_timeout_sec_;
@@ -2478,7 +2460,6 @@ class MasterService {
         const std::string& source_segment, const CreateDrainJobRequest& request,
         const std::unordered_set<std::string>* failed_targets);
 
-    std::atomic<bool> job_dispatch_active_{false};
     TimerScheduler::TimerPtr job_dispatch_timer_;
     static constexpr uint64_t kJobDispatchThreadSleepMs = 500;
     std::mutex job_mutex_;
@@ -2597,8 +2578,8 @@ class MasterService {
 
     // Declared last so exception unwinding in MasterService's ctor destroys
     // and joins these background-thread managers before any host member
-    // (namespaces_, memory_eviction_, master_state_mutex_, lifecycle_state_,
-    // kv_event_sink_, etc.) is torn down.
+    // (namespaces_, memory_eviction_, master_state_mutex_, state_,
+    // kv_event_publisher_, etc.) is torn down.
     DfsManager dfs_manager_;
     KvcsManager kvcs_manager_;
 };

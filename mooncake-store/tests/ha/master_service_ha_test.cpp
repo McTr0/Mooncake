@@ -3376,6 +3376,9 @@ TEST_F(MasterServiceHATest, PruningWorkerStopBeforeStartRemainsLatched) {
                               .set_default_kv_lease_ttl(50)
                               .set_enable_ha(true)
                               .set_enable_oplog(true)
+                              .set_enable_oplog_snapshot(true)
+                              .set_oplog_prune_chunk_batch_count(10)
+                              .set_oplog_prune_max_batches_per_second(50)
                               .set_cluster_id(cluster_id)
                               .build();
     MasterService service(service_config);
@@ -3386,8 +3389,7 @@ TEST_F(MasterServiceHATest, PruningWorkerStopBeforeStartRemainsLatched) {
 
     service.RequestStop();
 
-    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
-              service.StartBatchOpLogPruningWorker(10, 50));
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
 }
 
 TEST_F(MasterServiceHATest, PruningWorkerStartRacesStopRequestSafely) {
@@ -3396,6 +3398,9 @@ TEST_F(MasterServiceHATest, PruningWorkerStartRacesStopRequestSafely) {
                               .set_default_kv_lease_ttl(50)
                               .set_enable_ha(true)
                               .set_enable_oplog(true)
+                              .set_enable_oplog_snapshot(true)
+                              .set_oplog_prune_chunk_batch_count(10)
+                              .set_oplog_prune_max_batches_per_second(50)
                               .set_cluster_id(cluster_id)
                               .build();
     MasterService service(service_config);
@@ -3408,7 +3413,7 @@ TEST_F(MasterServiceHATest, PruningWorkerStartRacesStopRequestSafely) {
     const auto start_calls_future = start_calls.get_future().share();
     auto start = std::async(std::launch::async, [&] {
         start_calls_future.wait();
-        return service.StartBatchOpLogPruningWorker(10, 50);
+        return service.Start();
     });
     auto stop = std::async(std::launch::async, [&] {
         start_calls_future.wait();
@@ -4649,125 +4654,172 @@ TEST_F(MasterServiceHATest,
 
 TEST_F(MasterServiceHATest,
        StepDownUnblocksInFlightWeightRpcWaitingOnRetryableOpLogError) {
-    auto backend = std::make_shared<FailingBatchHaKvBackend>();
+    for (const auto stop_mode : {MasterService::StopMode::kImmediate,
+                                 MasterService::StopMode::kGracefulDrain}) {
+        SCOPED_TRACE(stop_mode == MasterService::StopMode::kImmediate
+                         ? "immediate_step_down"
+                         : "graceful_sigterm_drain");
+        auto backend = std::make_shared<FailingBatchHaKvBackend>();
+        auto config =
+            MasterServiceConfig::builder()
+                .set_enable_ha(true)
+                .set_enable_oplog(true)
+                .set_weight_management_oplog_capability_confirmed(true)
+                .set_cluster_id("stepdown_weight_rpc_retryable_error")
+                .build();
+        MasterService service(config);
+        ASSERT_EQ(
+            ErrorCode::OK,
+            MasterServiceTestPeer(service).PrepareBatchOpLogBackendForTesting(
+                backend));
+        ASSERT_EQ(ErrorCode::OK, service.Start());
+
+        // Retryable backend errors keep OrderedOpLogWriter retrying
+        // indefinitely (retry_timeout == 0), so an in-flight Weight RPC on
+        // RpcWorkerPool blocks in PersistAndPublish until RequestStop() cancels
+        // durability waits (both on immediate step-down and graceful SIGTERM).
+        backend->SetTxnError(ErrorCode::ETCD_OPERATION_ERROR);
+
+        const auto ports = getFreeTcpPorts(1);
+        ASSERT_EQ(1u, ports.size());
+        TrackingWeightRpcService rpc_service(service);
+        auto handler_future = rpc_service.GetHandlerResultFuture();
+        auto worker_pool = std::make_unique<RpcWorkerPool>(1);
+        coro_rpc::coro_rpc_server server(/*thread_num=*/1, ports.front(),
+                                         "127.0.0.1", std::chrono::seconds(0),
+                                         /*tcp_no_delay=*/true);
+        worker_pool->Register<&TrackingWeightRpcService::BeginWeightImport>(
+            server, rpc_service);
+        auto started = server.async_start();
+        ASSERT_FALSE(started.hasResult());
+
+        coro_rpc::coro_rpc_client client;
+        auto connect_ec = async_simple::coro::syncAwait(
+            client.connect("127.0.0.1", std::to_string(ports.front())));
+        ASSERT_FALSE(connect_ec) << connect_ec.message();
+
+        const WeightRevisionIdentity identity{
+            .tenant_id = "default",
+            .name_space = "production",
+            .resource_id = "llama-70b",
+            .revision = "step-100",
+            .weight_generation = 7,
+        };
+        const BeginWeightImportRequest request{
+            .identity = identity,
+            .expected_payload_count = 2,
+            .expected_logical_bytes = 2048,
+            // A layout-free import must be HOT to reach the durability wait.
+            .policy =
+                WeightStoragePolicy{
+                    .preferred_residency = WeightResidencyState::HOT,
+                    .migration_mode = WeightMigrationMode::MANUAL,
+                },
+            .affinity_summary =
+                WeightAffinitySummary{
+                    .affinity_count = 2,
+                    .affinity_digest = std::string(64, 'c'),
+                },
+        };
+
+        std::thread rpc_caller([&] {
+            [[maybe_unused]] auto rpc_resp = async_simple::coro::syncAwait(
+                client.call_for<&TrackingWeightRpcService::BeginWeightImport>(
+                    std::chrono::seconds(10), request));
+        });
+        struct ScopedCleanup {
+            coro_rpc::coro_rpc_server& server;
+            MasterService& service;
+            std::thread& rpc_caller;
+            std::unique_ptr<RpcWorkerPool>& worker_pool;
+            ~ScopedCleanup() {
+                service.RequestStop();
+                server.stop();
+                if (rpc_caller.joinable()) {
+                    rpc_caller.join();
+                }
+                worker_pool.reset();
+                service.Stop();
+            }
+        } cleanup{server, service, rpc_caller, worker_pool};
+
+        // Wait deterministically until the writer has retried at least once,
+        // proving the pooled Weight RPC is actively blocked waiting for
+        // durability.
+        ASSERT_TRUE(backend->WaitForTxnCalls(2, std::chrono::seconds(5)));
+        EXPECT_EQ(std::future_status::timeout,
+                  handler_future.wait_for(std::chrono::milliseconds(0)));
+
+        auto step_down = std::async(std::launch::async, [&] {
+            service.RequestStop(stop_mode);
+            server.stop();
+            worker_pool.reset();
+            service.Stop();
+        });
+
+        const auto shutdown_status =
+            step_down.wait_for(std::chrono::seconds(5));
+        if (shutdown_status != std::future_status::ready) {
+            // Break any regression deadlock so teardown completes and fails
+            // cleanly.
+            MasterServiceTestPeer::StopHaJournalForTesting(service);
+        }
+        step_down.get();
+        if (rpc_caller.joinable()) {
+            rpc_caller.join();
+        }
+
+        EXPECT_EQ(std::future_status::ready, shutdown_status);
+        EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
+        ASSERT_EQ(std::future_status::ready,
+                  handler_future.wait_for(std::chrono::seconds(5)));
+        const auto result = handler_future.get();
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(WeightManagementError::DURABILITY_FAILED, result.error());
+        EXPECT_FALSE(service.IsStarted());
+        EXPECT_FALSE(service
+                         .GetWeightRevision(
+                             GetWeightRevisionRequest{.identity = identity})
+                         .has_value());
+    }
+}
+
+TEST_F(MasterServiceHATest,
+       GracefulDrainAllowsHealthyAdmittedSegmentMountToPersist) {
+    const std::string cluster_id = "graceful_drain_admitted_mount";
+    auto backend = std::make_shared<FakeBatchHaKvBackend>();
     auto config = MasterServiceConfig::builder()
                       .set_enable_ha(true)
                       .set_enable_oplog(true)
-                      .set_weight_management_oplog_capability_confirmed(true)
-                      .set_cluster_id("stepdown_weight_rpc_retryable_error")
+                      .set_cluster_id(cluster_id)
                       .build();
     MasterService service(config);
     ASSERT_EQ(ErrorCode::OK,
               MasterServiceTestPeer(service).PrepareBatchOpLogBackendForTesting(
                   backend));
-    service.MarkReadyForServing();
     ASSERT_EQ(ErrorCode::OK, service.Start());
-    service.ActivateServing();
 
-    // Retryable backend errors keep OrderedOpLogWriter retrying indefinitely
-    // (retry_timeout == 0), so an in-flight Weight RPC on RpcWorkerPool blocks
-    // in PersistAndPublish until RequestStop() cancels durability waits.
-    backend->SetTxnError(ErrorCode::ETCD_OPERATION_ERROR);
-
-    const auto ports = getFreeTcpPorts(1);
-    ASSERT_EQ(1u, ports.size());
-    TrackingWeightRpcService rpc_service(service);
-    auto handler_future = rpc_service.GetHandlerResultFuture();
-    auto worker_pool = std::make_unique<RpcWorkerPool>(1);
-    coro_rpc::coro_rpc_server server(/*thread_num=*/1, ports.front(),
-                                     "127.0.0.1", std::chrono::seconds(0),
-                                     /*tcp_no_delay=*/true);
-    worker_pool->Register<&TrackingWeightRpcService::BeginWeightImport>(
-        server, rpc_service);
-    auto started = server.async_start();
-    ASSERT_FALSE(started.hasResult());
-
-    coro_rpc::coro_rpc_client client;
-    auto connect_ec = async_simple::coro::syncAwait(
-        client.connect("127.0.0.1", std::to_string(ports.front())));
-    ASSERT_FALSE(connect_ec) << connect_ec.message();
-
-    const WeightRevisionIdentity identity{
-        .tenant_id = "default",
-        .name_space = "production",
-        .resource_id = "llama-70b",
-        .revision = "step-100",
-        .weight_generation = 7,
-    };
-    const BeginWeightImportRequest request{
-        .identity = identity,
-        .expected_payload_count = 2,
-        .expected_logical_bytes = 2048,
-        // A layout-free import must be HOT to reach the durability wait.
-        .policy =
-            WeightStoragePolicy{
-                .preferred_residency = WeightResidencyState::HOT,
-                .migration_mode = WeightMigrationMode::MANUAL,
-            },
-        .affinity_summary =
-            WeightAffinitySummary{
-                .affinity_count = 2,
-                .affinity_digest = std::string(64, 'c'),
-            },
-    };
-
-    std::thread rpc_caller([&] {
-        [[maybe_unused]] auto rpc_resp = async_simple::coro::syncAwait(
-            client.call_for<&TrackingWeightRpcService::BeginWeightImport>(
-                std::chrono::seconds(10), request));
-    });
-    struct ScopedCleanup {
-        coro_rpc::coro_rpc_server& server;
-        MasterService& service;
-        std::thread& rpc_caller;
-        std::unique_ptr<RpcWorkerPool>& worker_pool;
-        ~ScopedCleanup() {
-            service.RequestStop();
-            server.stop();
-            if (rpc_caller.joinable()) {
-                rpc_caller.join();
-            }
-            worker_pool.reset();
-            service.Stop();
-        }
-    } cleanup{server, service, rpc_caller, worker_pool};
-
-    // Wait deterministically until the writer has retried at least once,
-    // proving the pooled Weight RPC is actively blocked waiting for durability.
-    ASSERT_TRUE(backend->WaitForTxnCalls(2, std::chrono::seconds(5)));
-    EXPECT_EQ(std::future_status::timeout,
-              handler_future.wait_for(std::chrono::milliseconds(0)));
-
-    auto step_down = std::async(std::launch::async, [&] {
-        service.RequestStop();
-        server.stop();
-        worker_pool.reset();
-        service.Stop();
-    });
-
-    const auto shutdown_status = step_down.wait_for(std::chrono::seconds(5));
-    if (shutdown_status != std::future_status::ready) {
-        // Break any regression deadlock so teardown completes and fails
-        // cleanly.
-        MasterServiceTestPeer::StopHaJournalForTesting(service);
-    }
-    step_down.get();
-    if (rpc_caller.joinable()) {
-        rpc_caller.join();
-    }
-
-    EXPECT_EQ(std::future_status::ready, shutdown_status);
-    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
-    ASSERT_EQ(std::future_status::ready,
-              handler_future.wait_for(std::chrono::seconds(5)));
-    const auto result = handler_future.get();
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(WeightManagementError::DURABILITY_FAILED, result.error());
+    // Simulate graceful SIGTERM before RpcWorkerPool finishes draining an
+    // already-admitted MountSegment handler.
+    service.RequestStop(MasterService::StopMode::kGracefulDrain);
+    EXPECT_EQ(MasterService::LifecycleState::kStopping,
+              service.GetLifecycleState());
     EXPECT_FALSE(service.IsStarted());
-    EXPECT_FALSE(
-        service
-            .GetWeightRevision(GetWeightRevisionRequest{.identity = identity})
-            .has_value());
+
+    const Segment segment = MakeSegment("graceful_drain_segment");
+    ASSERT_TRUE(service.MountSegment(segment, generate_uuid()).has_value());
+
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+    ASSERT_EQ(1u, batch.entries.size());
+    EXPECT_EQ(OpType::SEGMENT_MOUNT, batch.entries[0].op_type);
+    EXPECT_EQ(segment.name, batch.entries[0].object_key);
+
+    service.Stop();
+    EXPECT_EQ(MasterService::LifecycleState::kStopped,
+              service.GetLifecycleState());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, service.Start());
 }
 
 TEST_F(MasterServiceHATest,

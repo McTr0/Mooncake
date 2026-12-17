@@ -144,11 +144,8 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
 
         wrapped_ = std::make_shared<WrappedMasterService>(wms_cfg);
 
-        // Commit the restore lifecycle before the RPC service is registered,
-        // moving Constructed -> Ready, resolving KV publishing and starting
-        // workers via Start(), then moving Ready -> Serving before admin/RPC
-        // ingress opens.
-        wrapped_->MarkReadyForServing();
+        // Resolve KV publishing and launch background workers before exposing
+        // the service to admin/RPC ingress.
         if (const ErrorCode start_err = wrapped_->Start();
             start_err != ErrorCode::OK) {
             LOG(ERROR) << "EmbeddedMaster WrappedMasterService::Start failed "
@@ -157,7 +154,6 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
             Stop();
             return false;
         }
-        wrapped_->ActivateServing();
 
         admin_server_->SetRuntimeState(ha::MasterRuntimeState::kServing);
         admin_server_->SetServiceDelegate(wrapped_);

@@ -55,7 +55,6 @@ class MasterAdminServer {
     struct RuntimeSnapshot {
         ha::MasterRuntimeState state = ha::MasterRuntimeState::kStarting;
         std::optional<ha::MasterView> leader_view;
-        std::shared_ptr<WrappedMasterService> service;
         bool service_available = false;
     };
 

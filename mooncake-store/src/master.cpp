@@ -1997,11 +1997,8 @@ int main(int argc, char* argv[]) {
             std::make_shared<mooncake::WrappedMasterService>(
                 mooncake::WrappedMasterServiceConfig(master_config, version),
                 metadata_server_ptr, http_metadata_remote_url);
-        // Open the restore lifecycle (RFC #4700, slice 1): the non-HA path
-        // has no promotion restore, so it moves Constructed -> Ready, resolves
-        // KV publishing and launches workers via Start(), then marks Serving
-        // before exposing the service to admin/RPC ingress.
-        wrapped_master_service->MarkReadyForServing();
+        // Resolve KV publishing and launch workers before exposing the service
+        // to admin/RPC ingress.
         if (const mooncake::ErrorCode start_err =
                 wrapped_master_service->Start();
             start_err != mooncake::ErrorCode::OK) {
@@ -2010,7 +2007,6 @@ int main(int argc, char* argv[]) {
             wrapped_master_service->Stop();
             return 1;
         }
-        wrapped_master_service->ActivateServing();
 
         mooncake::MasterAdminServer admin_server(
             static_cast<uint16_t>(master_config.metrics.port),

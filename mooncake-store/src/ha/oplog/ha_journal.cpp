@@ -247,18 +247,20 @@ ErrorCode HaJournal::StartPruning(uint64_t chunk_batch_count,
     return pruning_worker_->Start();
 }
 
-void HaJournal::RequestStop() {
-    RequestStopPruning();
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->RequestStop();
+void HaJournal::RequestStop(bool graceful_drain) {
+    {
+        std::lock_guard lock(pruning_mutex_);
+        pruning_stop_requested_ = true;
+        if (pruning_worker_) {
+            pruning_worker_->RequestStop();
+        }
     }
-}
-
-void HaJournal::RequestStopPruning() {
-    std::lock_guard lock(pruning_mutex_);
-    pruning_stop_requested_ = true;
-    if (pruning_worker_) {
-        pruning_worker_->RequestStop();
+    if (ordered_oplog_writer_) {
+        if (graceful_drain) {
+            ordered_oplog_writer_->RequestGracefulDrain();
+        } else {
+            ordered_oplog_writer_->RequestStop();
+        }
     }
 }
 

@@ -136,9 +136,15 @@ class OrderedOpLogWriter {
     void ActivateRuntimeMetrics();
     void Start();
     // Close admission and interrupt backoff without joining threads or
-    // executing continuations on the caller. A running writer wakes pending
-    // durability waiters asynchronously. Before Start(), Stop() drains them.
+    // executing continuations on the caller. A running writer cancels pending
+    // waits independently of backend I/O and durable callbacks. Before Start(),
+    // Stop() drains them.
     void RequestStop();
+    // Graceful shutdown drain: keep accepting commits from already-admitted
+    // RPCs while the backend is healthy, but immediately abort retry backoff
+    // and escalate to RequestStop() if the writer is retrying or hits a
+    // retryable write error.
+    void RequestGracefulDrain();
     // Concurrent callers share one join. Calls on writer-owned threads only
     // request shutdown; the owner must call Stop() from another thread.
     virtual void Stop();

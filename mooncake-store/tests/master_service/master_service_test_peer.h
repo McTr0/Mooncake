@@ -487,13 +487,9 @@ class MasterServiceTestPeer {
 
     // Force a lifecycle state so worker-admission can be tested without
     // running a real promotion restore.
-    static void SetRestoreLifecycleStateForTesting(
-        MasterService& service, MasterService::RestoreLifecycleState state) {
-        service.lifecycle_state_.store(state, std::memory_order_release);
-    }
-
-    bool AdmitsBusinessWorkersForTesting() const {
-        return service_.AdmitsBusinessWorkers();
+    static void SetLifecycleStateForTesting(
+        MasterService& service, MasterService::LifecycleState state) {
+        service.state_.store(state, std::memory_order_release);
     }
 
     static auto& SoftPinDeadlineIndex(MasterService& service) {
@@ -511,7 +507,6 @@ class MasterServiceTestPeer {
     }
 
     static void StopDrainDispatchForTesting(MasterService& service) {
-        service.job_dispatch_active_.store(false, std::memory_order_release);
         service.job_dispatch_timer_.reset();
     }
 

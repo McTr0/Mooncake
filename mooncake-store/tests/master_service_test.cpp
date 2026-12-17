@@ -215,24 +215,24 @@ TEST_F(MasterServiceTest,
                                TenantId::Default(), ReplicaType::ALL));
 
     // Skip refresh when workers are disallowed at entry or mid-stat.
-    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
-        service, MasterService::RestoreLifecycleState::kRecovering);
+    MasterServiceTestPeer::SetLifecycleStateForTesting(
+        service, MasterService::LifecycleState::kRestoring);
     peer.RefreshKvcsDfsUsageForTesting();
     EXPECT_EQ(driver_state->stat_calls, 0);
     EXPECT_TRUE(driver_state->deleted_keys.empty());
 
-    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
-        service, MasterService::RestoreLifecycleState::kConstructed);
+    MasterServiceTestPeer::SetLifecycleStateForTesting(
+        service, MasterService::LifecycleState::kRunning);
     driver_state->on_get_stats = [&] {
-        MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
-            service, MasterService::RestoreLifecycleState::kFailed);
+        MasterServiceTestPeer::SetLifecycleStateForTesting(
+            service, MasterService::LifecycleState::kRestoreFailed);
     };
     peer.RefreshKvcsDfsUsageForTesting();
     EXPECT_EQ(driver_state->stat_calls, 1);
     EXPECT_TRUE(driver_state->deleted_keys.empty());
     driver_state->on_get_stats = nullptr;
-    MasterServiceTestPeer::SetRestoreLifecycleStateForTesting(
-        service, MasterService::RestoreLifecycleState::kConstructed);
+    MasterServiceTestPeer::SetLifecycleStateForTesting(
+        service, MasterService::LifecycleState::kRunning);
 
     driver_state->fail_delete = true;
     peer.RefreshKvcsDfsUsageForTesting();
@@ -7078,6 +7078,37 @@ TEST_F(MasterServiceTest, StopHttpMetadataCleanupWaitsForInFlightDelete) {
         << "a cleanup request was queued after stop";
     EXPECT_FALSE(server.WaitForDeleteCount(4, std::chrono::milliseconds(300)))
         << "a DELETE arrived after StopHttpMetadataCleanup returned";
+}
+
+TEST_F(MasterServiceTest, RequestStopSignalsHttpMetadataCleanupBeforeStop) {
+    RecordingDeleteServer server;
+    server.HoldRequest(1);
+
+    MasterService service;
+    service.setHttpMetadataRemoteUrl(server.Url());
+    ASSERT_EQ(ErrorCode::OK, service.Start());
+    MasterServiceTestPeer peer(service);
+
+    peer.CleanupHttpMetadataForTesting("segment_a");
+    ASSERT_TRUE(server.WaitForDeleteCount(1, std::chrono::seconds(5)));
+    peer.CleanupHttpMetadataForTesting("segment_b");
+    ASSERT_EQ(1u, peer.HttpMetadataCleanupQueueSizeForTesting());
+
+    // RequestStop() must immediately drop queued segments and block further
+    // enqueues without blocking on the in-flight DELETE.
+    const auto before = std::chrono::steady_clock::now();
+    service.RequestStop();
+    EXPECT_LT(std::chrono::steady_clock::now() - before,
+              std::chrono::milliseconds(500));
+    EXPECT_EQ(0u, peer.HttpMetadataCleanupQueueSizeForTesting());
+    peer.CleanupHttpMetadataForTesting("segment_c");
+    EXPECT_EQ(0u, peer.HttpMetadataCleanupQueueSizeForTesting());
+
+    // Releasing the single in-flight DELETE skips segment_a's rpc key and the
+    // dropped segments; Stop() then joins cleanly.
+    server.ReleaseRequest(1);
+    service.Stop();
+    EXPECT_EQ(1u, server.DeleteCount());
 }
 
 TEST_F(MasterServiceTest, StopHttpMetadataCleanupIsNoOpWhenNeverStarted) {

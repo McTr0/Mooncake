@@ -336,7 +336,6 @@ class ClientSessionRegistry {
     const Clock::duration active_ttl_;
     const Clock::duration suspicion_ttl_;
     const std::function<bool()> admits_expiry_;
-    std::atomic<bool> expiry_stop_requested_{false};
     TimerScheduler expiry_scheduler_{1};
     TimerScheduler::TimerPtr expiry_timer_;
 };

@@ -109,11 +109,12 @@ class HaJournal {
     ErrorCode StartPruning(uint64_t chunk_batch_count,
                            uint64_t max_batches_per_second);
 
-    // Stop pruning alone without closing writer admission.
-    void RequestStopPruning();
-    // Signal both workers without joining. Wake pending durability waiters
-    // before the owner drains any RPCs waiting on them.
-    void RequestStop();
+    // Signal both workers without joining. When `graceful_drain` is false,
+    // closes OrderedOpLogWriter admission and wakes pending durability waiters
+    // immediately. When `graceful_drain` is true, stops pruning immediately
+    // while keeping a healthy writer accepting admitted RPCs (aborting retry
+    // waits on retryable errors).
+    void RequestStop(bool graceful_drain = false);
     // Stage-2 shutdown (blocking, idempotent): joins the pruning worker (if
     // running) and stops OrderedOpLogWriter, failing pending AwaitDurable
     // waiters and draining in-flight durable callbacks.

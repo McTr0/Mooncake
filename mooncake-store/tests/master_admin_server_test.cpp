@@ -1898,11 +1898,9 @@ TEST_F(MasterAdminServerTest,
     svc_config.default_kv_lease_ttl = 5000;
     svc_config.enable_metric_reporting = false;
     auto service = std::make_shared<WrappedMasterService>(svc_config);
-    service->MarkReadyForServing();
     ASSERT_EQ(ErrorCode::OK, service->Start());
-    service->ActivateServing();
-    ASSERT_EQ(MasterService::RestoreLifecycleState::kServing,
-              service->GetRestoreLifecycleState());
+    ASSERT_EQ(MasterService::LifecycleState::kRunning,
+              service->GetLifecycleState());
 
     int port = getFreeTcpPort();
     MasterAdminServer admin(static_cast<uint16_t>(port), false);

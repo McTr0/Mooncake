@@ -343,12 +343,6 @@ void MasterAdminServer::Stop() {
 }
 
 void MasterAdminServer::WaitForActiveServiceRequests() {
-    // Wait for any concurrent RefreshStorageMetrics() call that sampled an
-    // active service pointer before blocking on in-flight HTTP/coro handlers.
-    {
-        std::lock_guard<std::mutex> refresh_lock(
-            storage_metrics_refresh_mutex_);
-    }
     std::unique_lock<std::mutex> lock(state_mutex_);
     active_service_cv_.wait(lock,
                             [this] { return active_service_users_ == 0; });
@@ -418,7 +412,6 @@ MasterAdminServer::RuntimeSnapshot MasterAdminServer::SnapshotState() const {
         snapshot = RuntimeSnapshot{
             .state = state_,
             .leader_view = leader_view_,
-            .service = service_,
             .service_available = service_available_,
         };
         state_provider = runtime_state_provider_;
@@ -625,10 +618,9 @@ void MasterAdminServer::ReleaseActiveServiceUser() const noexcept {
 
 void MasterAdminServer::RefreshStorageMetrics() const {
     std::lock_guard<std::mutex> refresh_lock(storage_metrics_refresh_mutex_);
-    const auto runtime = SnapshotState();
-    const auto storage = runtime.service_available && runtime.service
-                             ? runtime.service->GetStorageUsageSnapshot()
-                             : TieredStorageUsageSnapshot{};
+    const auto service = AcquireActiveService();
+    const auto storage = service ? service->GetStorageUsageSnapshot()
+                                 : TieredStorageUsageSnapshot{};
     MasterMetricManager::instance().project_storage_usage(storage);
 }
 

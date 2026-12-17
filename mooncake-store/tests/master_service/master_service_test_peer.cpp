@@ -81,7 +81,7 @@ void MasterServiceTestPeer::RunTenantEvictForTesting() {
 }
 
 void MasterServiceTestPeer::SetKvTenantEpochTrackingForTesting(bool enabled) {
-    service_.kv_event_sink_.SetEpochTrackingForTesting(enabled);
+    service_.kv_event_publisher_.SetEpochTrackingForTesting(enabled);
 }
 
 void MasterServiceTestPeer::SetRemoveAllTenantHookForTesting(
@@ -90,11 +90,11 @@ void MasterServiceTestPeer::SetRemoveAllTenantHookForTesting(
 }
 
 uint64_t MasterServiceTestPeer::GetKvClearedPublishedForTesting() const {
-    return service_.kv_event_sink_.cleared_published_count();
+    return service_.kv_event_publisher_.cleared_published_count();
 }
 
 uint64_t MasterServiceTestPeer::GetKvClearedSuppressedForTesting() const {
-    return service_.kv_event_sink_.cleared_suppressed_count();
+    return service_.kv_event_publisher_.cleared_suppressed_count();
 }
 
 void MasterServiceTestPeer::SetNoFProbeFnForTesting(

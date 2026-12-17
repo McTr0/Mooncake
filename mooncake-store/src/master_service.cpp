@@ -718,7 +718,7 @@ RegionDriverRegistry CreateMasterRegionDrivers(
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
-    : kv_event_sink_(BuildKvEventConfig(config)),
+    : kv_event_publisher_(BuildKvEventConfig(config)),
       weight_manager_(weight_backend_,
                       config.weight_migration_max_members_per_round,
                       config.weight_migration_max_bytes_per_round),
@@ -750,7 +750,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
       view_version_(config.view_version),
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
-                       [this] { return AdmitsBusinessWorkers(); }),
+                       [this] { return IsStarted(); }),
       nof_heartbeat_interval_sec_(
           std::chrono::seconds(config.nof_heartbeat_interval_sec)),
       nof_heartbeat_probe_timeout_ms_(
@@ -764,6 +764,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
                            config.dynamic_replication_max_memory_replicas),
       enable_oplog_(config.enable_ha && config.enable_oplog &&
                     ha::HaBackendSupportsOpLog(config.ha_backend_type)),
+      enable_oplog_snapshot_(enable_oplog_ && config.enable_oplog_snapshot),
+      oplog_prune_chunk_batch_count_(config.oplog_prune_chunk_batch_count),
+      oplog_prune_max_batches_per_second_(
+          config.oplog_prune_max_batches_per_second),
       weight_management_mutations_enabled_(
           !enable_oplog_ ||
           config.weight_management_oplog_capability_confirmed),
@@ -1036,11 +1040,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
     }
 
     // Create timers disabled during construction (no threads spawned until
-    // Start()) so RequestStop() can disable them without racing Start()/Stop().
+    // Start()). TimerScheduler::RequestStop() cancels pending timers and blocks
+    // re-arming from in-flight callbacks without needing per-timer stop flags.
     replica_cleanup_timer_ = replica_cleanup_scheduler_.CreateTimer([this]() {
-        // RFC #4700 slice 1: no metadata sweep while a promotion restore
-        // is in flight; the restore itself owns the metadata transition.
-        if (AdmitsBusinessWorkers()) {
+        if (IsStarted()) {
             ClearInvalidHandles();
         }
     });
@@ -1048,56 +1051,26 @@ MasterService::MasterService(const MasterServiceConfig& config)
 #ifdef USE_NOF
     nof_heartbeat_timer_ = nof_heartbeat_scheduler_.CreateTimer(
         [this](TimerScheduler::Timer& self) {
-            if (worker_state_.load(std::memory_order_acquire) ==
-                WorkerState::kStopRequested) {
-                return;
-            }
-            const auto delay = RunNofHeartbeatTick();
-            if (worker_state_.load(std::memory_order_acquire) !=
-                WorkerState::kStopRequested) {
-                self.Enable(delay);
-            }
+            self.Enable(RunNofHeartbeatTick());
         });
 #endif
 
     job_dispatch_timer_ =
         periodic_scheduler_.CreateTimer([this](TimerScheduler::Timer& self) {
-            if (!job_dispatch_active_.load(std::memory_order_acquire)) {
-                return;
-            }
             RunJobDispatchTick();
-            if (job_dispatch_active_.load(std::memory_order_acquire)) {
-                self.Enable(
-                    std::chrono::milliseconds(kJobDispatchThreadSleepMs));
-            }
+            self.Enable(std::chrono::milliseconds(kJobDispatchThreadSleepMs));
         });
 
     task_cleanup_timer_ =
         periodic_scheduler_.CreateTimer([this](TimerScheduler::Timer& self) {
-            if (worker_state_.load(std::memory_order_acquire) ==
-                WorkerState::kStopRequested) {
-                return;
-            }
             RunTaskCleanupTick();
-            if (worker_state_.load(std::memory_order_acquire) !=
-                WorkerState::kStopRequested) {
-                self.Enable(
-                    std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
-            }
+            self.Enable(std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
         });
 
     weight_reconciliation_timer_ = weight_reconciliation_scheduler_.CreateTimer(
         [this](TimerScheduler::Timer& self) {
-            if (worker_state_.load(std::memory_order_acquire) ==
-                WorkerState::kStopRequested) {
-                return;
-            }
             RunWeightReconciliationTick();
-            if (worker_state_.load(std::memory_order_acquire) !=
-                WorkerState::kStopRequested) {
-                self.Enable(
-                    std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
-            }
+            self.Enable(std::chrono::milliseconds(kTaskCleanupThreadSleepMs));
         });
 
     if (!root_fs_dir_.empty()) {
@@ -1161,12 +1134,12 @@ StorageEvictionHost MasterService::MakeStorageEvictionHost() {
             [this](metadata::Namespace& ns, const route::WriteGuard& hold) {
                 EraseMetadata(ns, hold, EraseMode::kFull);
             },
-        .admits_workers = [this] { return AdmitsBusinessWorkers(); },
+        .admits_workers = [this] { return IsStarted(); },
         .with_state_read_lock =
             [this](const std::function<void()>& fn) {
                 std::shared_lock<std::shared_mutex> shared_lock(
                     master_state_mutex_);
-                if (!AdmitsBusinessWorkers()) {
+                if (!IsStarted()) {
                     return false;
                 }
                 fn();
@@ -1232,19 +1205,20 @@ void MasterService::InitDfsAllocatorFromEnvironment(
 
 namespace {
 
-const char* RestoreLifecycleStateToString(
-    MasterService::RestoreLifecycleState state) {
+const char* LifecycleStateToString(MasterService::LifecycleState state) {
     switch (state) {
-        case MasterService::RestoreLifecycleState::kConstructed:
-            return "Constructed";
-        case MasterService::RestoreLifecycleState::kRecovering:
-            return "Recovering";
-        case MasterService::RestoreLifecycleState::kReady:
-            return "Ready";
-        case MasterService::RestoreLifecycleState::kServing:
-            return "Serving";
-        case MasterService::RestoreLifecycleState::kFailed:
-            return "Failed";
+        case MasterService::LifecycleState::kInit:
+            return "Init";
+        case MasterService::LifecycleState::kRestoring:
+            return "Restoring";
+        case MasterService::LifecycleState::kRestoreFailed:
+            return "RestoreFailed";
+        case MasterService::LifecycleState::kRunning:
+            return "Running";
+        case MasterService::LifecycleState::kStopping:
+            return "Stopping";
+        case MasterService::LifecycleState::kStopped:
+            return "Stopped";
     }
     return "Unknown";
 }
@@ -1256,30 +1230,34 @@ ErrorCode MasterService::Start(ErrorCode* kv_event_error) {
         *kv_event_error = ErrorCode::OK;
     }
     std::lock_guard<std::mutex> lock(lifecycle_control_mutex_);
-    const auto worker_state = worker_state_.load(std::memory_order_acquire);
-    if (worker_state == WorkerState::kStopRequested) {
-        LOG(ERROR) << "Start: refusing to start a stopping or stopped "
-                      "MasterService";
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-    }
-    const RestoreLifecycleState state =
-        lifecycle_state_.load(std::memory_order_acquire);
-    if (state == RestoreLifecycleState::kRecovering ||
-        state == RestoreLifecycleState::kFailed) {
-        LOG(ERROR) << "Start: refusing transition from "
-                   << RestoreLifecycleStateToString(state);
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-    }
-    if (worker_state == WorkerState::kStarted) {
+    const LifecycleState current = state_.load(std::memory_order_acquire);
+    if (current == LifecycleState::kRunning) {
         return ErrorCode::OK;
     }
+    if (current != LifecycleState::kInit) {
+        LOG(ERROR) << "Start: refusing transition from "
+                   << LifecycleStateToString(current);
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+
+    struct StartRollback {
+        MasterService* service;
+        bool active{true};
+        void Dismiss() noexcept { active = false; }
+        ~StartRollback() {
+            if (active) {
+                service->StopWorkersAndPublisherLocked();
+            }
+        }
+    } rollback{this};
 
     // Resolve KV publishing to active or disabled before launching workers
     // that can mutate KV state. On bind/config failure, log and keep serving
-    // with publishing disabled, reporting the sink error via kv_event_error.
-    const ErrorCode kv_err = kv_event_sink_.Start();
+    // with publishing disabled, reporting the publisher error via
+    // kv_event_error.
+    const ErrorCode kv_err = kv_event_publisher_.Start();
     if (kv_err != ErrorCode::OK) {
-        LOG(ERROR) << "Failed to start KV event sink: " << toString(kv_err)
+        LOG(ERROR) << "Failed to start KV event publisher: " << toString(kv_err)
                    << "; continuing with KV event publishing disabled";
         if (kv_event_error != nullptr) {
             *kv_event_error = kv_err;
@@ -1289,11 +1267,24 @@ ErrorCode MasterService::Start(ErrorCode* kv_event_error) {
     try {
         // A restore with conflict repairs may already have started the
         // writer. Start is idempotent and runs before any other producer.
-        if (auto err = ha_journal_.Start(); err != ErrorCode::OK) {
-            stopped_ = true;
-            StopWorkersAndSinkLocked();
+        if (const ErrorCode err = ha_journal_.Start(); err != ErrorCode::OK) {
             return err;
         }
+        if (enable_oplog_snapshot_) {
+            if (const ErrorCode err = ha_journal_.StartPruning(
+                    oplog_prune_chunk_batch_count_,
+                    oplog_prune_max_batches_per_second_);
+                err != ErrorCode::OK) {
+                LOG(ERROR) << "Failed to start batch OpLog pruning worker: "
+                           << toString(err);
+                return err;
+            }
+            LOG(INFO) << "Batch OpLog pruning worker started, chunk_batches="
+                      << oplog_prune_chunk_batch_count_
+                      << ", max_batches_per_second="
+                      << oplog_prune_max_batches_per_second_;
+        }
+
         // Start owned lifecycles before any raw std::thread so cleanup can
         // accept work before expiry can retire a session.
         client_offboarding_worker_.Start();
@@ -1316,7 +1307,6 @@ ErrorCode MasterService::Start(ErrorCode* kv_event_error) {
         // Start shared lightweight periodic timers (drain dispatch + task
         // cleanup).
         if (job_dispatch_timer_) {
-            job_dispatch_active_.store(true, std::memory_order_release);
             job_dispatch_timer_->Enable();
         }
         task_cleanup_timer_->Enable(
@@ -1341,9 +1331,7 @@ ErrorCode MasterService::Start(ErrorCode* kv_event_error) {
 
         dynamic_replication_.Start(
             [this](const TenantId& tenant_id, const std::string& key) {
-                // RFC #4700 slice 1: dynamic replica proposals mutate business
-                // metadata, so they stay out of the restore window.
-                if (!AdmitsBusinessWorkers()) {
+                if (!IsStarted()) {
                     return;
                 }
                 std::shared_lock<std::shared_mutex> shared_lock(
@@ -1353,41 +1341,53 @@ ErrorCode MasterService::Start(ErrorCode* kv_event_error) {
     } catch (const std::exception& e) {
         LOG(ERROR) << "MasterService::Start failed launching workers: "
                    << e.what();
-        stopped_ = true;
-        StopWorkersAndSinkLocked();
         return ErrorCode::INTERNAL_ERROR;
     } catch (...) {
         LOG(ERROR) << "MasterService::Start failed launching workers: unknown "
                       "exception";
-        stopped_ = true;
-        StopWorkersAndSinkLocked();
         return ErrorCode::INTERNAL_ERROR;
     }
 
     // A concurrent RequestStop permanently closes admission. Never expose
-    // even a transient started state after that signal.
-    auto expected = WorkerState::kNotStarted;
-    if (!worker_state_.compare_exchange_strong(expected,
-                                               WorkerState::kStarted)) {
+    // even a transient running state after that signal.
+    LifecycleState expected = LifecycleState::kInit;
+    if (!state_.compare_exchange_strong(expected, LifecycleState::kRunning,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
         LOG(WARNING) << "Start: stop requested concurrently during worker "
                         "startup; rolling back";
-        stopped_ = true;
-        StopWorkersAndSinkLocked();
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
+
+    rollback.Dismiss();
     if (memory_eviction_) {
         memory_eviction_->coordinator.NotifyMemoryHighWatermark();
     }
-
+    LOG(INFO) << "Master lifecycle -> Running";
     return ErrorCode::OK;
 }
 
-void MasterService::RequestStop() {
-    worker_state_.store(WorkerState::kStopRequested, std::memory_order_release);
-    ha_journal_.RequestStop();
+void MasterService::RequestStop(StopMode mode) {
+    LifecycleState current = state_.load(std::memory_order_acquire);
+    while (current != LifecycleState::kStopping &&
+           current != LifecycleState::kStopped &&
+           !state_.compare_exchange_weak(current, LifecycleState::kStopping,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+    }
+
+    ha_journal_.RequestStop(/*graceful_drain=*/mode ==
+                            StopMode::kGracefulDrain);
+
+    periodic_scheduler_.RequestStop();
+    graceful_unmount_scheduler_.RequestStop();
+    replica_cleanup_scheduler_.RequestStop();
+    weight_reconciliation_scheduler_.RequestStop();
+#ifdef USE_NOF
+    nof_heartbeat_scheduler_.RequestStop();
+#endif
+
     client_sessions_.RequestStop();
-    drain_job_deadlines_.RequestStop();
-    graceful_unmount_deadlines_.RequestStop();
     dynamic_replication_.RequestStop();
     dfs_manager_.RequestStop();
     kvcs_manager_.RequestStop();
@@ -1395,43 +1395,30 @@ void MasterService::RequestStop() {
     if (memory_eviction_) {
         memory_eviction_->coordinator.Stop();
     }
-    job_dispatch_active_.store(false, std::memory_order_release);
-    if (replica_cleanup_timer_) {
-        replica_cleanup_timer_->Disable();
+    {
+        std::lock_guard<std::mutex> lk(http_metadata_cleanup_mutex_);
+        http_metadata_cleanup_running_ = false;
+        http_metadata_cleanup_queue_.clear();
     }
-    if (job_dispatch_timer_) {
-        job_dispatch_timer_->Disable();
-    }
-    if (task_cleanup_timer_) {
-        task_cleanup_timer_->Disable();
-    }
-    if (weight_reconciliation_timer_) {
-        weight_reconciliation_timer_->Disable();
-    }
-#ifdef USE_NOF
-    if (nof_heartbeat_timer_) {
-        nof_heartbeat_timer_->Disable();
-    }
-#endif
+    http_metadata_cleanup_cv_.notify_all();
 }
 
 void MasterService::Stop() {
     std::lock_guard<std::mutex> lock(lifecycle_control_mutex_);
-    if (stopped_) {
+    if (state_.load(std::memory_order_acquire) == LifecycleState::kStopped) {
         return;
     }
-    stopped_ = true;
-    StopWorkersAndSinkLocked();
+    StopWorkersAndPublisherLocked();
 }
 
-void MasterService::StopWorkersAndSinkLocked() {
+void MasterService::StopWorkersAndPublisherLocked() {
     // Stage 1: Signal producers without joining them. The runtime closes
     // ingress and issues the same signal before it drains in-flight RPCs.
-    RequestStop();
+    RequestStop(StopMode::kImmediate);
 
     // Stage 2: Stop the batch OpLog pruner and writer FIRST while namespaces
-    // and kv_event_sink_ remain alive. Stopping the writer rejects new appends,
-    // wakes/fails any pending AwaitDurable waiters (unblocking weight
+    // and kv_event_publisher_ remain alive. Stopping the writer rejects new
+    // appends, wakes/fails any pending AwaitDurable waiters (unblocking weight
     // reconciliation), and drains durable callbacks.
     ha_journal_.Stop();
 
@@ -1455,12 +1442,13 @@ void MasterService::StopWorkersAndSinkLocked() {
 
     client_offboarding_worker_.Stop();
 
-    // Stage 4: Stop async sinks after all producers have exited: drain/stop
-    // remote HTTP metadata cleanup and wake/drain KvEventSink while namespaces
-    // remain alive.
+    // Stage 4: Join async sinks after all producers have exited while
+    // namespaces remain alive.
     StopHttpMetadataCleanupLocked();
-    kv_event_sink_.Stop();
+    kv_event_publisher_.Stop();
     client_sessions_.Reset();
+
+    state_.store(LifecycleState::kStopped, std::memory_order_release);
 }
 
 MasterService::~MasterService() {
@@ -1476,11 +1464,6 @@ MasterService::~MasterService() {
 void MasterService::SetBatchOpLogTerminalCallback(
     OrderedOpLogWriter::TerminalCallback callback) {
     ha_journal_.SetTerminalCallback(std::move(callback));
-}
-
-ErrorCode MasterService::StartBatchOpLogPruningWorker(
-    uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
-    return ha_journal_.StartPruning(chunk_batch_count, max_batches_per_second);
 }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
@@ -2911,9 +2894,12 @@ void MasterService::StopReplicaCleanupWorker() {
 }
 
 void MasterService::ScheduleReplicaCleanup() {
-    if (replica_cleanup_timer_ &&
-        worker_state_.load(std::memory_order_acquire) !=
-            WorkerState::kStopRequested) {
+    if (!replica_cleanup_timer_) {
+        return;
+    }
+    const LifecycleState state = state_.load(std::memory_order_acquire);
+    if (state != LifecycleState::kStopping &&
+        state != LifecycleState::kStopped) {
         replica_cleanup_timer_->Enable();
     }
 }
@@ -3245,9 +3231,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
 }
 
 void MasterService::RunTaskCleanupTick() {
-    // RFC #4700 slice 1: task pruning, soft-pin expiry and dynamic
-    // replication cleanup all mutate business metadata.
-    if (!AdmitsBusinessWorkers()) {
+    if (!IsStarted()) {
         return;
     }
 
@@ -3262,7 +3246,7 @@ void MasterService::RunTaskCleanupTick() {
 }
 
 void MasterService::RunWeightReconciliationTick() {
-    if (!AdmitsBusinessWorkers()) {
+    if (!IsStarted()) {
         return;
     }
     const auto now_ms = static_cast<uint64_t>(
@@ -3415,8 +3399,9 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
         graceful_unmount_deadlines_.Schedule(
             {segment_id, client_id, *generation}, expire_time);
     }
-    if (worker_state_.load(std::memory_order_acquire) !=
-        WorkerState::kStopRequested) {
+    const LifecycleState state = state_.load(std::memory_order_acquire);
+    if (state != LifecycleState::kStopping &&
+        state != LifecycleState::kStopped) {
         graceful_unmount_scheduler_.Start();
     }
     return {};
@@ -4123,7 +4108,7 @@ tl::expected<void, ErrorCode> MasterService::PublishRestoredObjects(
         auto& metadata = accessor.Get();
         metadata.MutablePart(0).SetChecksum(standby_meta.object_checksum);
         metadata.session_id = standby_meta.session_id.value_or("");
-        KvEventSink::SeedRestoredObject(metadata, accessor.GetState());
+        KvEventPublisher::SeedRestoredObject(metadata, accessor.GetState());
         route::ObjectRef ref{object.user_key, generation};
         // Record each live memory replica on its orphaned segment while the
         // object is already held, avoiding a second pass over installed keys.
@@ -4215,39 +4200,25 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
-    // A private candidate can retry from Ready or Failed until Start()
-    // commits worker startup. Recovering excludes a second restore while
-    // the first rewrites metadata outside lifecycle_control_mutex_.
+    // A private candidate can retry from kInit or kRestoreFailed until Start()
+    // or RequestStop() closes restore admission. kRestoring excludes a second
+    // restore while the first rewrites metadata outside
+    // lifecycle_control_mutex_.
     {
         std::lock_guard<std::mutex> lock(lifecycle_control_mutex_);
-        if (worker_state_.load(std::memory_order_acquire) !=
-            WorkerState::kNotStarted) {
-            LOG(ERROR) << "RestoreFromStandbyState: refusing restore after "
-                          "startup or shutdown";
+        LifecycleState expected = state_.load(std::memory_order_acquire);
+        if (expected != LifecycleState::kInit &&
+            expected != LifecycleState::kRestoreFailed) {
+            LOG(ERROR) << "RestoreFromStandbyState: refusing restore in state="
+                       << LifecycleStateToString(expected);
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
-        RestoreLifecycleState expected =
-            lifecycle_state_.load(std::memory_order_acquire);
-        if (expected == RestoreLifecycleState::kServing) {
-            LOG(ERROR) << "RestoreFromStandbyState: refusing restore of a "
-                          "serving service (lifecycle state="
-                       << RestoreLifecycleStateToString(expected) << ")";
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-        if (expected == RestoreLifecycleState::kRecovering) {
-            LOG(ERROR) << "RestoreFromStandbyState: refusing a second restore "
-                          "while one is already in flight";
-            return tl::make_unexpected(
-                ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-        }
-        if (!lifecycle_state_.compare_exchange_strong(
-                expected, RestoreLifecycleState::kRecovering,
-                std::memory_order_acq_rel)) {
-            LOG(ERROR) << "RestoreFromStandbyState: lost the admission race "
-                          "(lifecycle state="
-                       << RestoreLifecycleStateToString(expected) << ")";
+        if (!state_.compare_exchange_strong(
+                expected, LifecycleState::kRestoring, std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            LOG(ERROR) << "RestoreFromStandbyState: refusing restore in state="
+                       << LifecycleStateToString(expected);
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
@@ -4257,60 +4228,19 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
         legacy_objects, metadata_store, initial_oplog_sequence_id, segments,
         chunk_object_count, expected_max_replica_id, legacy_weight_metadata);
 
-    lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
-                                              : RestoreLifecycleState::kFailed,
-                           std::memory_order_release);
-    LOG(INFO) << "Restore lifecycle -> "
-              << RestoreLifecycleStateToString(lifecycle_state_.load());
+    const LifecycleState next = result.has_value()
+                                    ? LifecycleState::kInit
+                                    : LifecycleState::kRestoreFailed;
+    LifecycleState expected = LifecycleState::kRestoring;
+    if (state_.compare_exchange_strong(expected, next,
+                                       std::memory_order_acq_rel,
+                                       std::memory_order_acquire)) {
+        LOG(INFO) << "Master lifecycle -> " << LifecycleStateToString(next);
+    } else {
+        LOG(INFO) << "Master lifecycle remained "
+                  << LifecycleStateToString(expected) << " after restore";
+    }
     return result;
-}
-
-MasterService::RestoreLifecycleState MasterService::GetRestoreLifecycleState()
-    const {
-    return lifecycle_state_.load(std::memory_order_acquire);
-}
-
-void MasterService::MarkReadyForServing() {
-    RestoreLifecycleState expected = RestoreLifecycleState::kConstructed;
-    if (!lifecycle_state_.compare_exchange_strong(
-            expected, RestoreLifecycleState::kReady)) {
-        LOG(ERROR) << "MarkReadyForServing: refusing transition from "
-                   << RestoreLifecycleStateToString(lifecycle_state_.load());
-        return;
-    }
-    LOG(INFO) << "Restore lifecycle -> Ready (non-HA initialization)";
-}
-
-void MasterService::ActivateServing() {
-    std::lock_guard<std::mutex> lock(lifecycle_control_mutex_);
-    if (!IsStarted()) {
-        LOG(ERROR) << "ActivateServing: service workers are not running";
-        return;
-    }
-    RestoreLifecycleState expected = RestoreLifecycleState::kReady;
-    if (!lifecycle_state_.compare_exchange_strong(
-            expected, RestoreLifecycleState::kServing)) {
-        LOG(ERROR) << "ActivateServing: refusing transition from "
-                   << RestoreLifecycleStateToString(lifecycle_state_.load());
-        return;
-    }
-    LOG(INFO) << "Restore lifecycle -> Serving";
-}
-
-bool MasterService::AdmitsBusinessWorkers() const {
-    if (!IsStarted()) {
-        return false;
-    }
-    switch (lifecycle_state_.load(std::memory_order_acquire)) {
-        case RestoreLifecycleState::kRecovering:
-        case RestoreLifecycleState::kFailed:
-            return false;
-        case RestoreLifecycleState::kConstructed:
-        case RestoreLifecycleState::kReady:
-        case RestoreLifecycleState::kServing:
-            return true;
-    }
-    return false;
 }
 
 tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
@@ -4704,7 +4634,6 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         for (const auto& [tenant, ref] : installed) {
             MetadataAccessorRW accessor(this, tenant, ref);
             if (accessor.IsPublished()) {
-                KvEventSink::ClearRestoredObject(accessor.GetState());
                 accessor.Erase();
             }
         }
@@ -7513,7 +7442,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     // Pending durable removals may still retain a tier, but
                     // no replica may advertise the contents being overwritten.
                     if (!eligible_replica_ids.empty()) {
-                        KvEventSink::InvalidateContent(accessor.GetState());
+                        KvEventPublisher::InvalidateContent(
+                            accessor.GetState());
                     }
                     metadata.BeginSessionTag(config.SessionId(),
                                              eligible_replica_ids);
@@ -9027,7 +8957,7 @@ long MasterService::RemoveAll(bool force) {
     // into its own baseline and wrongly conclude nothing raced.
     // Tracking which tenants ended up empty costs a hash insert per visited
     // tenant, so it is skipped entirely when nobody is listening for `cleared`.
-    const auto epoch_baseline = kv_event_sink_.SnapshotEpochs();
+    const auto epoch_baseline = kv_event_publisher_.SnapshotEpochs();
     const bool track_cleared_tenants = epoch_baseline.has_value();
     std::unordered_set<std::string> tenants_seen;
     std::unordered_set<std::string> tenants_with_remaining_objects;
@@ -9063,8 +8993,8 @@ long MasterService::RemoveAll(bool force) {
         for (const auto& tenant : tenants_seen) {
             if (!tenants_with_remaining_objects.contains(tenant)) {
                 const TenantId tid(tenant);
-                kv_event_sink_.PublishClearedIfEpochUnchanged(
-                    tid, epoch_baseline->For(tid));
+                kv_event_publisher_.PublishClearedIfEpochUnchanged(
+                    tid, *epoch_baseline);
             }
         }
     }
@@ -9081,7 +9011,7 @@ long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
     const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     // This overload knows its tenant up front, so the epoch can be read before
     // the scan starts rather than at first sight of an object.
-    const auto entry_epoch = kv_event_sink_.ReadEpoch(normalized_tenant);
+    const auto entry_epoch = kv_event_publisher_.ReadEpoch(normalized_tenant);
 
     // A `cleared` event means "this tenant is now empty". Deciding that from
     // the tenant's remaining objects is wrong in both directions: a tenant
@@ -9096,8 +9026,8 @@ long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
 
     if (entry_epoch.has_value() && result.saw_object &&
         !result.skipped_object) {
-        kv_event_sink_.PublishClearedIfEpochUnchanged(normalized_tenant,
-                                                      *entry_epoch);
+        kv_event_publisher_.PublishClearedIfEpochUnchanged(normalized_tenant,
+                                                           *entry_epoch);
     }
 
     VLOG(1) << "action=remove_all_objects"
@@ -10791,7 +10721,7 @@ void MasterService::EvictionThreadFunc() {
         // eviction, expired-processing discard and promotion retry all
         // mutate business metadata, so none of them runs while a promotion
         // restore is in flight.
-        if (!AdmitsBusinessWorkers()) {
+        if (!IsStarted()) {
             coordinator.WaitForNextCycle(/*keep_draining_memory=*/false);
             continue;
         }
@@ -11655,7 +11585,7 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
 TimerScheduler::Duration MasterService::RunNofHeartbeatTick() {
     // RFC #4700 slice 1: heartbeat-driven NoF unmounts mutate segment
     // and replica state.
-    if (!AdmitsBusinessWorkers()) {
+    if (!IsStarted()) {
         return std::chrono::milliseconds(kNoFHeartbeatThreadSleepMs);
     }
 
@@ -12429,7 +12359,7 @@ bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
     // Never block the deadline scheduler on a long planning walk. The stop
     // flag makes that walk exit; retry until the job can be processed.
     bool retry = true;
-    if (AdmitsBusinessWorkers()) {
+    if (IsStarted()) {
         std::unique_lock<std::mutex> lock(job.mutex, std::try_to_lock);
         if (lock) {
             ProcessDrainJobStop(job);
@@ -12442,11 +12372,10 @@ bool MasterService::ApplyDrainJobTimeout(DrainJob& job) {
 void MasterService::HandleDrainJobTimeout(
     const std::weak_ptr<DrainJob>& weak_job) {
     auto job = weak_job.lock();
-    if (!job || !job_dispatch_active_.load(std::memory_order_acquire)) {
+    if (!job || !IsStarted()) {
         return;
     }
-    if (ApplyDrainJobTimeout(*job) &&
-        job_dispatch_active_.load(std::memory_order_acquire)) {
+    if (ApplyDrainJobTimeout(*job) && IsStarted()) {
         drain_job_deadlines_.Schedule(
             weak_job, std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(kJobDispatchThreadSleepMs));
@@ -12949,8 +12878,7 @@ void MasterService::ProcessDrainJobs() {
 }
 
 void MasterService::RunJobDispatchTick() {
-    // RFC #4700 slice 1: drain jobs mutate business metadata.
-    if (!AdmitsBusinessWorkers()) {
+    if (!IsStarted()) {
         return;
     }
 
@@ -12975,10 +12903,12 @@ KvEventConfig MasterService::BuildKvEventConfig(
     return kv_config;
 }
 
-bool MasterService::KvEventsEnabled() const { return kv_event_sink_.enabled(); }
+bool MasterService::KvEventsEnabled() const {
+    return kv_event_publisher_.enabled();
+}
 
 KvEventPublisher::Stats MasterService::GetKvEventStats() const {
-    return kv_event_sink_.GetStats();
+    return kv_event_publisher_.GetStats();
 }
 
 void MasterService::setHttpMetadataServer(HttpMetadataServer* server) {
@@ -13007,27 +12937,12 @@ void MasterService::setHttpMetadataRemoteUrl(
     LOG(INFO) << "HTTP metadata cleanup on client timeout: enabled "
                  "(remote metadata server "
               << metadata_connstring << ")";
-    // Defer thread spawn until Start() so WrappedMasterService construction
-    // starts no background threads.
-    if (IsStarted() && !http_metadata_cleanup_thread_.joinable()) {
-        http_metadata_cleanup_running_ = true;
-        http_metadata_cleanup_thread_ =
-            std::thread(&MasterService::HttpMetadataCleanupThreadFunc, this);
-        LOG(INFO) << "HTTP metadata cleanup worker thread started";
-    }
 }
 
 void MasterService::StopHttpMetadataCleanupLocked() {
-    if (!http_metadata_cleanup_thread_.joinable()) {
-        return;
+    if (http_metadata_cleanup_thread_.joinable()) {
+        http_metadata_cleanup_thread_.join();
     }
-    {
-        std::lock_guard<std::mutex> lk(http_metadata_cleanup_mutex_);
-        http_metadata_cleanup_running_ = false;
-        http_metadata_cleanup_queue_.clear();
-    }
-    http_metadata_cleanup_cv_.notify_all();
-    http_metadata_cleanup_thread_.join();
 }
 
 void MasterService::cleanupHttpMetadata(const std::string& segment_name) {

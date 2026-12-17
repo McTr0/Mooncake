@@ -137,11 +137,9 @@ TEST(MasterRpcContractAndSiblingsTest,
     config.default_kv_lease_ttl = 0;
     config.enable_metric_reporting = false;
     WrappedMasterService service(config);
-    service.MarkReadyForServing();
     ASSERT_EQ(ErrorCode::OK, service.Start());
-    service.ActivateServing();
-    ASSERT_EQ(MasterService::RestoreLifecycleState::kServing,
-              service.GetRestoreLifecycleState());
+    ASSERT_EQ(MasterService::LifecycleState::kRunning,
+              service.GetLifecycleState());
 
     RpcWorkerPool worker_pool(2);
     coro_rpc::coro_rpc_server server(2, /*port=*/0, "127.0.0.1",
