@@ -829,24 +829,6 @@ Both `--kv_events_bind_endpoint` and `--kv_events_backend_id` are required when
 the publisher is enabled. If either value is empty, or the ZMQ socket cannot
 bind, the master logs an error and continues with event publishing disabled.
 
-The master binds the publisher after restore and HA leadership validation,
-before starting background workers or accepting requests. Restore emits no
-events. Subscribers that need a complete inventory after failover must
-reconcile with the new master. Check `GET /kv_events/status` to confirm that
-publishing is active.
-
-**Direct C++ callers** must now call `MasterService::Start()` after the final
-restore and before serving requests, even with KV events disabled. Construction
-alone leaves business workers paused. `Start()` returns `ErrorCode::OK` if and
-only if background workers started (`IsStarted() == true`); if only the KV
-event publisher fails to bind or initialize, `Start()` logs the error, reports
-it through the optional `kv_event_error` out-parameter, and continues serving
-with `KvEventsEnabled() == false`. If `Start()` returns a non-OK error, worker
-startup failed or was rolled back and the candidate should be discarded. Close
-ingress before shutdown, signal `RequestStop()`, drain in-flight requests, then
-call `Stop()`. A stopped instance cannot be restarted. The standalone and
-embedded masters handle these steps automatically.
-
 ```bash
 mooncake_master \
   --enable_kv_events=true \
