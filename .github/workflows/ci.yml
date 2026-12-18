@@ -1,296 +1,163 @@
-name: 'Build & Test (Linux)'
-
-# Automatic PR checks run ordinary validation only; heavy PR CI is triggered
-# separately by writer comments via ci-comment.yml. Post-merge pushes to main
-# and release/** call _ci-heavy.yml directly and refresh shared sccache and
-# Cargo caches.
+name: PR 6401 KV events, HA shutdown and benchmarks
 on:
-  push:
-    branches:
-      - "main"
-      - "release/**"
-  pull_request:
-    branches:
-      - "main"
-      - "release/**"
-    types: [opened, synchronize, reopened]
   workflow_dispatch: {}
 
 permissions:
-  actions: read
   contents: read
-  pull-requests: read
-
-# A branch push lets the running build finish: a full run outlasts the gap
-# between rapid merges, so cancelling on every push would cancel the whole
-# batch. Newer pushes still replace the single pending run, and fast-checks
-# widens the diff base across any superseded runs.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  fast-checks:
-    name: Fast lint, format, contract, and path checks
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      src: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.src }}
-      tent: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.tent }}
-      store_rs: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.store_rs }}
-      docs: ${{ steps.base.outputs.select_all == 'true' && 'true' || steps.filter.outputs.docs }}
+  verify:
+    if: github.repository == 'McTr0/Mooncake' && github.ref == 'refs/heads/codex/verify-6401-4e4d10ec'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, benchmarks]
+    env:
+      BASE: 21b7ab5ad4a25f506028f276d27bdc33425974d3
+      PR_TREE: 4e4d10ec5c212d7a2c2b1679cebccfc374913ebf
+      GTEST_COLOR: 'no'
+    defaults:
+      run:
+        shell: bash
     steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        persist-credentials: false
-
-    - name: Resolve base ref
-      id: base
-      env:
-        EVENT_NAME: ${{ github.event_name }}
-        PR_BASE_REF: ${{ github.base_ref }}
-        EVENT_BEFORE: ${{ github.event.before }}
-        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        HEAD_SHA: ${{ github.sha }}
-        REF_NAME: ${{ github.ref_name }}
-        WORKFLOW_FILE: ci.yml
-        RUN_NUMBER: ${{ github.run_number }}
-        GH_TOKEN: ${{ github.token }}
-      run: python3 scripts/ci/resolve_push_base.py
-      shell: bash
-
-    - uses: dorny/paths-filter@v3
-      if: steps.base.outputs.select_all != 'true'
-      id: filter
-      with:
-        # PRs use the native PR file list; branch pushes compare against the
-        # last non-skipped push run so coalesced merges do not miss paths.
-        base: ${{ github.event_name == 'push' && steps.base.outputs.base_ref || '' }}
-        ref: ${{ github.event_name == 'push' && github.sha || '' }}
-        filters: .github/ci-paths.json
-
-    - name: Set up Python 3.10 and 3.12
-      uses: actions/setup-python@v5
-      with:
-        python-version: |
-          3.10
-          3.12
-
-    - name: Install Python check and format tools
-      run: |
-        python -m pip install --disable-pip-version-check \
-          ruff==0.6.9 pyright==1.1.411 packaging pytest==8.3.5 pyyaml \
-          clang-format==20.1.8 numpy msgpack requests hypothesis==6.141.0
-        python3.10 -m pip install --disable-pip-version-check \
-          numpy pytest msgpack requests hypothesis==6.141.0
-      shell: bash
-
-    - name: Spell Check Repo
-      id: typos
-      continue-on-error: true
-      uses: crate-ci/typos@v1.30.2
-
-    - name: Check code format
-      id: code_format
-      continue-on-error: true
-      run: |
-        # Check script exists and is executable
-        if [[ ! -x ./scripts/code_format.sh ]]; then
-          echo "Error: code_format.sh not found or not executable"
-          exit 1
-        fi
-
-        ./scripts/code_format.sh --check --changed-lines --base "${BASE_REF}"
-      shell: bash
-
-    - name: Check changed Python files
-      id: python_checks
-      continue-on-error: true
-      run: |
-        mapfile -d '' python_files < <(
-          git diff --name-only --diff-filter=ACMR -z "${BASE_REF}"...HEAD -- \
-            '*.py' \
-            ':(exclude)extern/**' \
-            ':(exclude)FAST25-release/**'
-        )
-        if [ "${#python_files[@]}" -eq 0 ]; then
-          echo "No changed Python files to check."
-          exit 0
-        fi
-
-        status=0
-        ruff check "${python_files[@]}" || status=1
-        python scripts/ci/check_changed_python_format.py \
-          "${BASE_REF}" "${python_files[@]}" || status=1
-        exit "$status"
-      shell: bash
-
-    - name: Check canonical reshard contract types
-      id: reshard_types
-      continue-on-error: true
-      run: bash scripts/check_reshard_types.sh
-      shell: bash
-
-    - name: Run focused release gate tests
-      id: release_gate_tests
-      continue-on-error: true
-      run: python -m pytest -q mooncake-wheel/tests/test_testpypi_wheel_gate.py
-      shell: bash
-
-    - name: Test CI service and smoke scripts
-      id: ci_script_tests
-      continue-on-error: true
-      run: python -m unittest discover -s scripts/ci/tests -v
-      shell: bash
-
-    - name: Test workflow control script
-      id: workflow_control_tests
-      continue-on-error: true
-      uses: actions/github-script@v8
-      with:
-        script: |
-          const { execFileSync } = require('node:child_process');
-          execFileSync(process.execPath, ['--test', 'scripts/ci/tests/test_workflow_control.js'], {
-            stdio: 'inherit',
-          });
-
-    - name: Run focused shell regression tests
-      id: shell_regression_tests
-      continue-on-error: true
-      run: |
-        status=0
-        bash scripts/tone_tests/tests/test_common_cleanup.sh || status=1
-        python3 -m unittest discover -s scripts/tone_tests/tests -p 'test_*.py' || status=1
-        exit "$status"
-      shell: bash
-
-    - name: Run CPU table, facade and range-plan contracts without a native build
-      id: engram_contracts
-      continue-on-error: true
-      env:
-        # mooncake-wheel holds the pure-Python modules the installed wheel
-        # merges into the package, such as mooncake._partial_read.
-        PYTHONPATH: ${{ github.workspace }}/python:${{ github.workspace }}/mooncake-wheel
-      run: |
-        status=0
-        for py in python3.10 python3.12; do
-          echo "=== Running Engram CPU contracts with ${py} ==="
-          "${py}" -m pytest -q scripts/test_engram_tables.py python/tests/store/test_facade.py python/tests/store/test_structured_ranges_properties.py python/tests/store/rs/test_is_exist_contract.py || status=1
-        done
-        exit "$status"
-      shell: bash
-
-    - name: Run Reshard SDK CPU contracts without a native build
-      id: reshard_sdk_tests
-      continue-on-error: true
-      env:
-        # The reshard SDK is a split package: its source tree supplies
-        # mooncake.reshard without building or installing the wheel. The
-        # real-TE suites skip unless MC_R2R_NATIVE=1, so this stays CPU-only.
-        PYTHONPATH: ${{ github.workspace }}/mooncake-reshard/python
-      run: |
-        status=0
-        for py in python3.10 python3.12; do
-          echo "=== Running Reshard SDK contracts with ${py} ==="
-          "${py}" -m pytest -q mooncake-reshard/tests || status=1
-        done
-        exit "$status"
-      shell: bash
-
-    - name: Verify fast-checks results
-      env:
-        TYPOS_OUTCOME: ${{ steps.typos.outcome }}
-        CODE_FORMAT_OUTCOME: ${{ steps.code_format.outcome }}
-        PYTHON_CHECKS_OUTCOME: ${{ steps.python_checks.outcome }}
-        RESHARD_TYPES_OUTCOME: ${{ steps.reshard_types.outcome }}
-        RELEASE_GATE_TESTS_OUTCOME: ${{ steps.release_gate_tests.outcome }}
-        CI_SCRIPT_TESTS_OUTCOME: ${{ steps.ci_script_tests.outcome }}
-        WORKFLOW_CONTROL_TESTS_OUTCOME: ${{ steps.workflow_control_tests.outcome }}
-        SHELL_REGRESSION_TESTS_OUTCOME: ${{ steps.shell_regression_tests.outcome }}
-        ENGRAM_CONTRACTS_OUTCOME: ${{ steps.engram_contracts.outcome }}
-        RESHARD_SDK_TESTS_OUTCOME: ${{ steps.reshard_sdk_tests.outcome }}
-      run: |
-        failed=()
-        check_outcome() {
-          local label="$1" outcome="$2"
-          echo "${label}: ${outcome}"
-          if [ "${outcome}" != "success" ]; then
-            echo "::error::${label} did not succeed (outcome: ${outcome})"
-            failed+=("${label}")
-          fi
-        }
-
-        check_outcome "Spell Check Repo" "${TYPOS_OUTCOME}"
-        check_outcome "Check code format" "${CODE_FORMAT_OUTCOME}"
-        check_outcome "Check changed Python files" "${PYTHON_CHECKS_OUTCOME}"
-        check_outcome "Check canonical reshard contract types" "${RESHARD_TYPES_OUTCOME}"
-        check_outcome "Run focused release gate tests" "${RELEASE_GATE_TESTS_OUTCOME}"
-        check_outcome "Test CI service and smoke scripts" "${CI_SCRIPT_TESTS_OUTCOME}"
-        check_outcome "Test workflow control script" "${WORKFLOW_CONTROL_TESTS_OUTCOME}"
-        check_outcome "Run focused shell regression tests" "${SHELL_REGRESSION_TESTS_OUTCOME}"
-        check_outcome "Run CPU table, facade and range-plan contracts" "${ENGRAM_CONTRACTS_OUTCOME}"
-        check_outcome "Run Reshard SDK CPU contracts" "${RESHARD_SDK_TESTS_OUTCOME}"
-
-        if [ "${#failed[@]}" -gt 0 ]; then
-          echo "Failed fast-checks (${#failed[@]}): ${failed[*]}"
-          exit 1
-        fi
-      shell: bash
-
-  docs-check:
-    name: Check Sphinx docs build
-    needs: [fast-checks]
-    if: needs.fast-checks.outputs.docs == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        persist-credentials: false
-
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
-
-    - name: Install documentation dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r docs/requirements-docs.txt
-
-    - name: Build docs with strict mode
-      working-directory: docs
-      run: make html SPHINXOPTS=-W
-
-  ordinary-result:
-    name: Automatic Ordinary CI
-    if: github.event_name != 'push' && always()
-    needs: [fast-checks, docs-check]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Require completed ordinary checks
-        env:
-          FAST: ${{ needs.fast-checks.result }}
-          DOCS: ${{ needs.docs-check.result }}
-          EXPECTED_DOCS: ${{ needs.fast-checks.outputs.docs == 'true' && 'success' || 'skipped' }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+          persist-credentials: false
+          sparse-checkout: scripts/ci/pr6401
+      - name: Verify the parent is the reviewed source tree
+        id: source
         run: |
-          test "$FAST" = success
-          test "$DOCS" = "$EXPECTED_DOCS"
-
-  heavy:
-    needs: [fast-checks]
-    if: >-
-      !failure() && !cancelled() &&
-      github.event_name != 'pull_request' &&
-      needs.fast-checks.result == 'success' &&
-      (needs.fast-checks.outputs.src == 'true' ||
-       needs.fast-checks.outputs.tent == 'true' ||
-       needs.fast-checks.outputs.store_rs == 'true')
-    uses: ./.github/workflows/_ci-heavy.yml
-    with:
-      checkout_ref: ${{ github.sha }}
-      src: ${{ needs.fast-checks.outputs.src == 'true' }}
-      tent: ${{ needs.fast-checks.outputs.tent == 'true' }}
-      store_rs: ${{ needs.fast-checks.outputs.store_rs == 'true' }}
+          mkdir results
+          current=$(git rev-parse HEAD^)
+          test "$(git rev-parse "$current^{tree}")" = "$PR_TREE"
+          git merge-base --is-ancestor "$BASE" "$current"
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          git log -1 --format='%H %T' "$current" | tee results/revisions.txt
+          git log -1 --format='%H %T' "$BASE" | tee -a results/revisions.txt
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.source.outputs.current }}
+          path: current
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.task == 'benchmarks'
+        with:
+          ref: ${{ env.BASE }}
+          path: base
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU dependencies and a pinned etcd
+        working-directory: current
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build lld
+          sudo bash dependencies.sh -y --skip-submodules
+          echo /usr/local/go/bin >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o etcd.tar.gz \
+            https://github.com/etcd-io/etcd/releases/download/v3.6.1/etcd-v3.6.1-linux-amd64.tar.gz
+          echo '1324664bfe56d178d1362a57462ca5a7b26a6d2cbe9e1c94b6820e32cb82d673  etcd.tar.gz' | sha256sum -c -
+          tar xzf etcd.tar.gz etcd-v3.6.1-linux-amd64/etcd
+          echo "$RUNNER_TEMP/etcd-v3.6.1-linux-amd64" >> "$GITHUB_PATH"
+      - name: Configure Release builds with failpoints only on the test runner
+        env:
+          TASK: ${{ matrix.task }}
+        run: |
+          { uname -srm; lscpu; free -h; c++ --version; cmake --version; go version; etcd --version; } | tee results/host.txt
+          sides=(current)
+          failpoints=ON
+          if [[ "$TASK" == benchmarks ]]; then
+            sides+=(base)
+            failpoints=OFF
+          fi
+          for side in "${sides[@]}"; do
+            git -C "$side" diff --exit-code HEAD
+            git -C "$side" submodule status | tee -a results/revisions.txt
+            cmake -S "$side" -B "$side-build" -G Ninja \
+              -DWITH_STORE=ON -DWITH_STORE_RUST=OFF -DUSE_HTTP=ON -DUSE_CUDA=OFF \
+              -DCMAKE_BUILD_TYPE=Release -DENABLE_DEBUG_SYMBOLS=OFF -DBUILD_EXAMPLES=OFF \
+              -DBUILD_UNIT_TESTS=ON -DBUILD_BENCHMARK=ON -DENABLE_KV_EVENTS=ON \
+              -DSTORE_USE_ETCD=ON -DMOONCAKE_ENABLE_TEST_FAILPOINTS="$failpoints" \
+              -DCMAKE_PROJECT_INCLUDE="$PWD/$side/scripts/ci/cmake_lld.cmake"
+            grep -Fx 'ENABLE_KV_EVENTS:BOOL=ON' "$side-build/CMakeCache.txt"
+            grep -Fx "MOONCAKE_ENABLE_TEST_FAILPOINTS:BOOL=$failpoints" "$side-build/CMakeCache.txt"
+          done
+      - name: Build the affected test targets
+        if: matrix.task == 'tests'
+        id: build_tests
+        run: |
+          cmake --build current-build --parallel 2 --target \
+            timer_scheduler_test ordered_oplog_writer_test ha_journal_test \
+            kv_event_publisher_test master_service_restore_lifecycle_test \
+            client_session_expiry_test dfs_manager_test kvcs_manager_test \
+            master_service_dfs_scenario_test prefetch_task_master_test high_availability_test
+          cmake --build current-build --parallel 1 --target \
+            master_service_ha_test master_service_test master_admin_server_test
+      - name: Run KV events, lifecycle and shutdown CTest suites
+        if: matrix.task == 'tests'
+        run: |
+          ctest --test-dir current-build --no-tests=error --output-on-failure -V \
+            -R '^(timer_scheduler|ordered_oplog_writer|ha_journal|kv_event_publisher|master_service_restore_lifecycle|client_session_expiry|dfs_manager|kvcs_manager|master_service_dfs_scenario|prefetch_task_master)_test$' \
+            | tee results/ctest.log
+          for test in DirectObserverEpochClearOrderingAndStopDrain PrivateRestoreAndRetryKeepEndpointUnbound \
+              FirstEventAfterRestoreIsRemovedAndNewKeyIsStored WorkerAndIngressWaitForPublisherStartupBeforeEvict \
+              BindFailureReportsErrorAndMasterContinuesServing StartWorkerFailureRollsBackResourcesAndBlocksRestart \
+              RequestStopConcurrentWithStartRollsBackWorkers RequestStopDuringJoinReleasesCallbackCaptures \
+              RequestStopCancelsWaitsWhileCallbackAndWriteAreBlocked RequestStopFencesWaiterAgainstLateWrite \
+              DurabilityCanOvertakeExtractedDeadline TerminalStateCanOvertakeExtractedDeadline; do
+            grep -F '[       OK ]' results/ctest.log | grep -F ".$test ("
+          done
+          GTEST_FILTER='*RequestStop*:*RequestGracefulDrain*' \
+            ctest --test-dir current-build --no-tests=error --output-on-failure -V \
+            -R '^(timer_scheduler|ordered_oplog_writer)_test$' --repeat until-fail:20 | tee results/repeat.log
+      - name: Validate step-down, recovery and admin requests
+        if: ${{ !cancelled() && steps.build_tests.outcome == 'success' }}
+        run: |
+          export GTEST_FILTER='*Repair*:*PruningWorker*:*StepDownUnblocksInFlightWeightRpc*:*Dfs*:*Kvcs*:*StepDownWaitsForInFlightAdminRequest*:*RuntimeStateProvider*:*StopWakesIdleWorkersBeforeNextCleanupSweep:*RequestStopSignalsHttpMetadataCleanupBeforeStop'
+          ctest --test-dir current-build --no-tests=error --output-on-failure -V \
+            -R '^(master_service_ha|master_service|master_admin_server)_test$' | tee results/step-down.log
+          for test in RequestStopCancelsRetryingRestoreRepair StepDownUnblocksInFlightWeightRpcWaitingOnRetryableOpLogError \
+              StepDownWaitsForInFlightAdminRequestBeforeStoppingService RequestStopSignalsHttpMetadataCleanupBeforeStop; do
+            grep -F '[       OK ]' results/step-down.log | grep -F ".$test ("
+          done
+      - name: Exercise termination and lease loss against an isolated etcd
+        if: ${{ !cancelled() && steps.build_tests.outcome == 'success' }}
+        run: python3 scripts/ci/pr6401/shutdown.py
+      - name: Build both masters, both writers and a shared trace client
+        if: matrix.task == 'benchmarks'
+        id: bench
+        run: |
+          cmake --build current-build --parallel 2 --target mooncake_master master_trace_bench oplog_batch_bench
+          cmake --build base-build --parallel 2 --target mooncake_master oplog_batch_bench
+          sha256sum {base,current}-build/mooncake-store/{src/mooncake_master,benchmarks/oplog_batch_bench} \
+            current-build/mooncake-store/benchmarks/master_trace_bench > results/binaries.sha256
+      - name: Compare three interleaved pairs per publishing mode with the repository gate
+        if: matrix.task == 'benchmarks'
+        working-directory: current
+        run: |
+          rc=0
+          for mode in off on; do
+            python3 ../scripts/ci/pr6401/trace_6401.py --mode "$mode" --runs 3 \
+              --base-master ../base-build/mooncake-store/src/mooncake_master \
+              --current-master ../current-build/mooncake-store/src/mooncake_master \
+              --bench ../current-build/mooncake-store/benchmarks/master_trace_bench \
+              --result-dir "../results/$mode" || rc=1
+          done
+          exit "$rc"
+      - name: Compare OpLog writers on fresh localhost etcd instances
+        if: ${{ !cancelled() && steps.bench.outcome == 'success' }}
+        run: python3 scripts/ci/pr6401/writer.py "$PWD"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr6401-${{ matrix.task }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 14
+          if-no-files-found: warn
